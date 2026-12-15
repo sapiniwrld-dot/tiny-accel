@@ -9,7 +9,10 @@ Two interchangeable op sets run the same forward pass:
 Quantization scheme (symmetric, values in [-127, 127]):
 * weights: one scale per output channel, fixed at load time
 * activations: one scale per row (per token), computed on the fly
-* attention: Q and softmax probs per row, K^T and V per column
+* attention: Q per row, K per token. For P @ V, V gets one scale per token
+  and that scale is folded into the probabilities before they are
+  quantized: P @ V == (P * s_v) @ (V / s_v). Every K and V scale depends
+  only on its own token, so an int8 KV cache never needs requantizing.
 Non-matmul ops (LayerNorm, softmax, GELU, residual adds) stay float and are
 treated as host work in v1.
 
@@ -80,6 +83,9 @@ class FloatOps:
     def matmul(self, a, b):
         return a @ b
 
+    def attn_pv(self, att, v):
+        return att @ v
+
 
 class Int8Ops:
     def __init__(self, P: dict, cfg: dict, int_matmul=int8_matmul):
@@ -107,6 +113,12 @@ class Int8Ops:
         bq, sb = quantize(b, axis=-2)  # per column of b
         return self._mm(aq, bq).astype(np.float32) * (sa * sb)
 
+    def attn_pv(self, att, v):
+        vq, sv = quantize(v, axis=-1)  # one scale per token (row of V)
+        p = att * np.swapaxes(sv, -1, -2)  # fold V scales into probs
+        pq, sp = quantize(p, axis=-1)  # per query row
+        return self._mm(pq, vq).astype(np.float32) * sp
+
 
 # --------------------------------------------------------- forward pass
 
@@ -127,29 +139,75 @@ def softmax(x):
     return e / e.sum(-1, keepdims=True)
 
 
-def forward(idx: np.ndarray, P: dict, cfg: dict, ops) -> np.ndarray:
-    """Logits for token ids `idx` of shape (B, T)."""
-    B, T = idx.shape
-    C, H = cfg["n_embd"], cfg["n_head"]
+class KVCache:
+    """Per-layer keys and values of all tokens seen so far, (B, H, t, D).
+
+    Stored as float here for simplicity. Because each token's K/V scale
+    depends only on that token, quantizing at use time gives exactly what
+    an int8 cache on the chip would.
+    """
+
+    def __init__(self, n_layer: int):
+        self.k = [None] * n_layer
+        self.v = [None] * n_layer
+
+    def __len__(self) -> int:
+        return 0 if self.k[0] is None else self.k[0].shape[2]
+
+    def append(self, l, k, v):
+        if self.k[l] is None:
+            self.k[l], self.v[l] = k, v
+        else:
+            self.k[l] = np.concatenate([self.k[l], k], axis=2)
+            self.v[l] = np.concatenate([self.v[l], v], axis=2)
+        return self.k[l], self.v[l]
+
+
+def _block(x, l, P, cfg, ops, cache=None):
+    B, T, C = x.shape
+    H = cfg["n_head"]
     D = C // H
+    p = f"blocks.{l}."
+    h = layer_norm(x, P[p + "ln1.weight"], P[p + "ln1.bias"])
+    qkv = ops.linear(h, p + "qkv")
+    q, k, v = (t.reshape(B, T, H, D).transpose(0, 2, 1, 3)
+               for t in np.split(qkv, 3, axis=-1))
+    if cache is None:
+        mask = np.triu(np.ones((T, T), dtype=bool), k=1)
+    else:
+        assert T == 1, "cached decode handles one new token at a time"
+        k, v = cache.append(l, k, v)
+        mask = None
+    att = ops.matmul(q, k.transpose(0, 1, 3, 2)) / np.sqrt(D)
+    if mask is not None:
+        att = np.where(mask, -np.inf, att)
+    y = ops.attn_pv(softmax(att), v)
+    y = y.transpose(0, 2, 1, 3).reshape(B, T, C)
+    x = x + ops.linear(y, p + "proj")
+    h = layer_norm(x, P[p + "ln2.weight"], P[p + "ln2.bias"])
+    return x + ops.linear(gelu(ops.linear(h, p + "fc")), p + "out")
+
+
+def forward(idx: np.ndarray, P: dict, cfg: dict, ops) -> np.ndarray:
+    """Logits for token ids `idx` of shape (B, T), full recompute."""
+    T = idx.shape[1]
     x = P["tok_emb.weight"][idx] + P["pos_emb.weight"][:T]
-    future = np.triu(np.ones((T, T), dtype=bool), k=1)
-
     for l in range(cfg["n_layer"]):
-        p = f"blocks.{l}."
-        h = layer_norm(x, P[p + "ln1.weight"], P[p + "ln1.bias"])
-        qkv = ops.linear(h, p + "qkv")
-        q, k, v = (t.reshape(B, T, H, D).transpose(0, 2, 1, 3)
-                   for t in np.split(qkv, 3, axis=-1))
-        att = ops.matmul(q, k.transpose(0, 1, 3, 2)) / np.sqrt(D)
-        att = softmax(np.where(future, -np.inf, att))
-        y = ops.matmul(att, v).transpose(0, 2, 1, 3).reshape(B, T, C)
-        x = x + ops.linear(y, p + "proj")
-        h = layer_norm(x, P[p + "ln2.weight"], P[p + "ln2.bias"])
-        x = x + ops.linear(gelu(ops.linear(h, p + "fc")), p + "out")
-
+        x = _block(x, l, P, cfg, ops)
     x = layer_norm(x, P["ln_f.weight"], P["ln_f.bias"])
     return ops.linear(x, "head")
+
+
+def decode_step(token: int, cache: KVCache, P, cfg, ops) -> np.ndarray:
+    """Logits (vocab,) for one new token, reusing the KV cache."""
+    pos = len(cache)
+    assert pos < cfg["block_size"], "context window is full"
+    x = P["tok_emb.weight"][token] + P["pos_emb.weight"][pos]
+    x = x[None, None, :]
+    for l in range(cfg["n_layer"]):
+        x = _block(x, l, P, cfg, ops, cache)
+    x = layer_norm(x, P["ln_f.weight"], P["ln_f.bias"])
+    return ops.linear(x, "head")[0, 0]
 
 
 def cross_entropy(logits: np.ndarray, targets: np.ndarray) -> float:
@@ -157,6 +215,22 @@ def cross_entropy(logits: np.ndarray, targets: np.ndarray) -> float:
     logp = z - np.log(np.exp(z).sum(-1, keepdims=True))
     picked = np.take_along_axis(logp, targets[..., None], axis=-1)
     return float(-picked.mean())
+
+
+def generate_cached(start_ids, P, cfg, ops, n_new, rng, temperature=1.0):
+    """KV-cache generation; stops when the context window is full."""
+    cache = KVCache(cfg["n_layer"])
+    ids = list(start_ids)
+    for t in ids:
+        logits = decode_step(t, cache, P, cfg, ops)
+    for _ in range(n_new):
+        if len(cache) >= cfg["block_size"]:
+            break
+        probs = softmax(logits / temperature)
+        ids.append(int(rng.choice(len(probs), p=probs)))
+        if len(cache) < cfg["block_size"]:
+            logits = decode_step(ids[-1], cache, P, cfg, ops)
+    return ids
 
 
 def generate(start_ids, P, cfg, ops, n_new, rng, temperature=1.0):
