@@ -87,6 +87,7 @@ class CostReport:
     cycles_by_unit: dict = field(default_factory=dict)
     macs: int = 0
     lines: list = field(default_factory=list)  # (op name, unit, cycles)
+    entries: list = field(default_factory=list)  # (op, unit) for energy
 
     @property
     def cycles(self) -> int:
@@ -101,7 +102,11 @@ class CostReport:
         return self.macs / (self.cycles * self.chip.peak_macs_per_cycle)
 
 
-def cost(schedule: list, cfg: dict, chip: ChipConfig) -> CostReport:
+def cost(schedule: list, cfg: dict, chip: ChipConfig,
+         force_unit: str | None = None) -> CostReport:
+    """Cycle cost of a schedule. force_unit pins every matmul to
+    "systolic" or "gemv" (for what-if studies); default picks the faster.
+    """
     fits = footprint(cfg)["total"] <= chip.sram_bytes
     rep = CostReport(chip=chip, weights_in_sram=fits)
     for op in schedule:
@@ -113,14 +118,16 @@ def cost(schedule: list, cfg: dict, chip: ChipConfig) -> CostReport:
                 "systolic": systolic_cycles(op.M, op.K, op.N, bpc, chip),
                 "gemv": gemv_cycles(op.M, op.K, op.N, bpc, chip),
             }
-            unit = min(options, key=options.get)
-            cyc = op.count * options[unit]
+            unit = force_unit or min(options, key=options.get)
+            cyc = op.count * (options[unit] + chip.op_overhead_cycles)
             rep.macs += op.count * op.M * op.K * op.N
         else:
             unit = "vector"
-            cyc = vector_cycles(op.kind, op.elements, chip)
+            cyc = (vector_cycles(op.kind, op.elements, chip)
+                   + chip.op_overhead_cycles)
         rep.cycles_by_unit[unit] = rep.cycles_by_unit.get(unit, 0) + cyc
         rep.lines.append((op.name, unit, cyc))
+        rep.entries.append((op, unit))
     return rep
 
 

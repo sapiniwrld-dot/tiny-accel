@@ -45,6 +45,7 @@ class ChipConfig:
     sram_bytes: int = 8 * 2**20
     sram_bytes_per_cycle: int = 2048
     dram_bytes_per_s: float = 100e9
+    op_overhead_cycles: int = 0  # control/sync cost added to every op
 
     @property
     def array(self) -> ArrayConfig:
