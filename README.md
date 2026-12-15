@@ -369,5 +369,9 @@ Key ones:
 No published per-token latency was found for a sub-10M-parameter model on an
 A100/H100, which is why the H100 rows are derived estimates.
 
+## License
+
+MIT. See [`LICENSE`](LICENSE).
+
 *NVIDIA and H100 are trademarks of NVIDIA Corporation. This project is not
 affiliated with or endorsed by NVIDIA or Apple.*

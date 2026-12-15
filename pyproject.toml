@@ -3,6 +3,8 @@ name = "tiny-accel"
 version = "0.1.0"
 description = "Simulated int8 systolic-array accelerator running a tiny GPT"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "sapiniwrld-dot", email = "sapiniwrld@gmail.com" }
 ]
