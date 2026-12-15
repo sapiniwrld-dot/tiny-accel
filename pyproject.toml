@@ -1,7 +1,7 @@
 [project]
 name = "tiny-accel"
 version = "0.1.0"
-description = "Add your description here"
+description = "Simulated int8 systolic-array accelerator running a tiny GPT"
 readme = "README.md"
 authors = [
     { name = "sapiniwrld-dot", email = "sapiniwrld@gmail.com" }
@@ -12,9 +12,6 @@ dependencies = [
     "torch>=2.15.0",
 ]
 
-[project.scripts]
-tiny-accel = "tiny_accel:main"
-
 [build-system]
 requires = ["uv_build>=0.13.9,<0.14.0"]
 build-backend = "uv_build"
@@ -23,3 +20,6 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
