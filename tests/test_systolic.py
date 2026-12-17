@@ -81,3 +81,39 @@ def test_full_gpt_forward_on_array_is_bit_exact():
     per_layer = 4 + 2 * cfg["n_head"]
     assert arr.stats.cycles > 0
     assert arr.stats.matmuls == cfg["n_layer"] * per_layer + 1
+
+
+@pytest.mark.parametrize("R,C", [(8, 8), (32, 32), (4, 8)])
+@pytest.mark.parametrize("M,K,N", [(1, 1, 1), (7, 33, 40), (1, 96, 1),
+                                   (7, 96, 40)])
+def test_batched_matches_cycle_mode(M, K, N, R, C):
+    rng = np.random.default_rng(M * 1000 + K * 10 + N)
+    A = rng.integers(-127, 128, (M, K), dtype=np.int8)
+    W = rng.integers(-127, 128, (K, N), dtype=np.int8)
+    cfg = ArrayConfig(R, C)
+    s1, s2 = Stats(), Stats()
+    out1 = matmul(A, W, cfg, s1, mode="cycle")
+    out2 = matmul(A, W, cfg, s2, mode="cycle-batched")
+    assert np.array_equal(out1, out2)
+    assert (s1.cycles, s1.tiles, s1.macs) == (s2.cycles, s2.tiles, s2.macs)
+
+
+def test_batched_chunking_matches(monkeypatch):
+    import tiny_accel.systolic as S
+
+    monkeypatch.setattr(S, "TILE_CHUNK", 3)  # force several chunks
+    rng = np.random.default_rng(9)
+    A = rng.integers(-127, 128, (5, 70), dtype=np.int8)
+    W = rng.integers(-127, 128, (70, 50), dtype=np.int8)
+    cfg = ArrayConfig(16, 16)
+    assert np.array_equal(matmul(A, W, cfg, mode="cycle-batched"),
+                          matmul(A, W, cfg, mode="cycle"))
+
+
+def test_fast_mode_still_exact_at_k_max_edge():
+    from tiny_accel.reference import K_MAX
+
+    A = np.full((1, K_MAX), 127, np.int8)
+    W = np.full((K_MAX, 2), -127, np.int8)
+    out = matmul(A, W, ArrayConfig(32, 32), mode="fast")
+    assert out.tolist() == [[-127 * 127 * K_MAX] * 2]

@@ -89,8 +89,12 @@ register(lambda: Backend(
     "numpy-blas", golden.int8_matmul, True, prepare=_blas_prepare,
     finish=_to_i32, note="golden model path: int8 via float64 BLAS (exact)"))
 register(lambda: Backend(
-    "systolic-cycle", _systolic("cycle"), True, max_macs=2_000_000,
+    "systolic-cycle", _systolic("cycle"), True, max_macs=3_000_000,
     note="original register-level simulator, 32x32 array"))
+register(lambda: Backend(
+    "systolic-cycle-batched", _systolic("cycle-batched"), True,
+    max_macs=200_000_000,
+    note="same register-level steps, all tiles at once, 32x32 array"))
 register(lambda: Backend(
     "systolic-fast", _systolic("fast"), True,
     note="simulator closed-form mode, 32x32 array"))

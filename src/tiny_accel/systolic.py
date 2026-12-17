@@ -16,9 +16,13 @@ weight W[i, j]. To compute A (M x K) @ W (K x N):
 Cycles per tile = R (weight load) + M + R + C - 2 (stream + drain).
 v1 does not overlap weight loading with streaming (no double buffering).
 
-Two modes give identical results and cycle counts:
-* "cycle": steps every register every cycle (slow, the ground truth)
-* "fast":  numpy result + the closed-form cycle count (for big sweeps)
+Three modes give identical results and cycle counts:
+* "cycle":         steps every register every cycle, one tile at a time
+                   (slow, the original ground truth; kept unchanged)
+* "cycle-batched": the same register-level steps, applied to many tiles at
+                   once as one 3-D array (much faster, same semantics)
+* "fast":          exact int8 result via golden.int8_matmul + the
+                   closed-form cycle count (for big sweeps)
 """
 
 import math
@@ -27,6 +31,7 @@ from dataclasses import dataclass
 import numpy as np
 
 QMAX = 127
+TILE_CHUNK = 2048  # tiles stepped together in "cycle-batched" mode
 
 
 @dataclass(frozen=True)
@@ -89,11 +94,74 @@ def run_tile(A: np.ndarray, W: np.ndarray, cfg: ArrayConfig):
     return out, R + stream
 
 
+def run_tiles_batched(A_tiles: np.ndarray, W_tiles: np.ndarray,
+                      cfg: ArrayConfig):
+    """run_tile for T independent tiles at once.
+
+    A_tiles: (T, M, rows) int8, W_tiles: (T, rows, cols) int8.
+    Returns (out int32 (T, M, cols), cycles summed over the T tiles, as if
+    they ran one after another like run_tile).
+    """
+    R, C = cfg.rows, cfg.cols
+    T, M, _ = A_tiles.shape
+    assert A_tiles.shape == (T, M, R) and W_tiles.shape == (T, R, C)
+    w = W_tiles.astype(np.int32)
+    A32 = A_tiles.astype(np.int32)
+    a_reg = np.zeros((T, R, C), np.int32)
+    p_reg = np.zeros((T, R, C), np.int32)
+    out = np.zeros((T, M, C), np.int32)
+    rows = np.arange(R)
+    cols = np.arange(C)
+
+    stream = M + R + C - 2
+    for t in range(stream):
+        m_in = t - rows
+        ok = (m_in >= 0) & (m_in < M)
+        # Activations move right one PE; a new column enters on the left.
+        a_reg[:, :, 1:] = a_reg[:, :, :-1].copy()
+        a_reg[:, :, 0] = 0
+        a_reg[:, rows[ok], 0] = A32[:, m_in[ok], rows[ok]]
+        # Partial sums move down one PE; zeros enter at the top.
+        p_reg[:, 1:, :] = p_reg[:, :-1, :].copy()
+        p_reg[:, 0, :] = 0
+        p_reg += a_reg * w
+        m_out = t - (R - 1) - cols
+        ok = (m_out >= 0) & (m_out < M)
+        out[:, m_out[ok], cols[ok]] = p_reg[:, R - 1, cols[ok]]
+    return out, T * (R + stream)
+
+
+def _matmul_cycle_batched(A, W, cfg: ArrayConfig):
+    M, K = A.shape
+    N = W.shape[1]
+    R, C = cfg.rows, cfg.cols
+    nk, nn = math.ceil(K / R), math.ceil(N / C)
+    Ap = np.zeros((M, nk * R), np.int8)
+    Ap[:, :K] = A
+    Wp = np.zeros((nk * R, nn * C), np.int8)
+    Wp[:K, :N] = W
+    # Tile t = (k index, n index), in the same order as "cycle" mode.
+    A_k = Ap.reshape(M, nk, R).transpose(1, 0, 2)              # (nk, M, R)
+    W_kn = Wp.reshape(nk, R, nn, C).transpose(0, 2, 1, 3)      # (nk, nn, R, C)
+    W_tiles = W_kn.reshape(nk * nn, R, C)
+    k_of = np.repeat(np.arange(nk), nn)
+    n_of = np.tile(np.arange(nn), nk)
+    acc = np.zeros((M, nn * C), np.int32)
+    cycles = 0
+    for s in range(0, nk * nn, TILE_CHUNK):
+        sl = slice(s, s + TILE_CHUNK)
+        out, cyc = run_tiles_batched(A_k[k_of[sl]], W_tiles[sl], cfg)
+        cycles += cyc
+        for j, n in enumerate(n_of[sl]):
+            acc[:, n * C:(n + 1) * C] += out[j]
+    return acc[:, :N], cycles, nk * nn
+
+
 def matmul(A: np.ndarray, W: np.ndarray, cfg: ArrayConfig,
            stats: Stats | None = None, mode: str = "cycle") -> np.ndarray:
     """Tile A (M, K) @ W (K, N) onto the array. Exact int32 result."""
     assert A.dtype == np.int8 and W.dtype == np.int8
-    assert mode in ("cycle", "fast")
+    assert mode in ("cycle", "cycle-batched", "fast")
     M, K = A.shape
     K2, N = W.shape
     assert K == K2
@@ -101,10 +169,13 @@ def matmul(A: np.ndarray, W: np.ndarray, cfg: ArrayConfig,
     R, C = cfg.rows, cfg.cols
 
     if mode == "fast":
-        acc = np.matmul(A.astype(np.int64), W.astype(np.int64))
-        acc = acc.astype(np.int32)
+        from .golden import int8_matmul
+
+        acc = int8_matmul(A, W)
         cycles = analytic_cycles(M, K, N, cfg)
         tiles = math.ceil(K / R) * math.ceil(N / C)
+    elif mode == "cycle-batched":
+        acc, cycles, tiles = _matmul_cycle_batched(A, W, cfg)
     else:
         acc = np.zeros((M, N), np.int32)
         cycles = tiles = 0
