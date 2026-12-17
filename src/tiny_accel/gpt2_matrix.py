@@ -11,6 +11,7 @@ This is one matrix of GPT-2 layer 0, not the full model.
 """
 
 import argparse
+import http.client
 import json
 import struct
 import sys
@@ -47,7 +48,8 @@ def http_fetcher(url: str, timeout: float = 30.0) -> Fetch:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = r.read()
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, OSError, ValueError,
+                http.client.HTTPException) as e:
             reason = str(getattr(e, "reason", e)).replace("\n", " ")
             raise FetchError(f"could not fetch bytes {start}-{end} of {url}: "
                              f"{reason}") from None
@@ -107,13 +109,18 @@ def load_layer0_fc(cache_dir="data/gpt2", fetch: Fetch | None = None) -> dict:
         return {"W": z["W"], "b": z["b"], "x": z["x"],
                 "TOKEN_IDS": [int(t) for t in z["TOKEN_IDS"]], "commit": COMMIT}
     fetch = fetch or http_fetcher(URL)
-    header, off = read_header(fetch)
-    t = lambda name, rows=None: read_tensor(fetch, header, off, name, rows)
-    n = len(TOKEN_IDS)
-    h = t("wte.weight", TOKEN_IDS) + t("wpe.weight", list(range(n)))
-    x = _layer_norm(h, t("h.0.ln_1.weight"), t("h.0.ln_1.bias"))
-    d = {"W": t("h.0.mlp.c_fc.weight"), "b": t("h.0.mlp.c_fc.bias"), "x": x,
-         "TOKEN_IDS": list(TOKEN_IDS), "commit": COMMIT}
+    try:
+        header, off = read_header(fetch)
+        t = lambda name, rows=None: read_tensor(fetch, header, off, name, rows)
+        n = len(TOKEN_IDS)
+        h = t("wte.weight", TOKEN_IDS) + t("wpe.weight", list(range(n)))
+        x = _layer_norm(h, t("h.0.ln_1.weight"), t("h.0.ln_1.bias"))
+        d = {"W": t("h.0.mlp.c_fc.weight"), "b": t("h.0.mlp.c_fc.bias"), "x": x,
+             "TOKEN_IDS": list(TOKEN_IDS), "commit": COMMIT}
+    except (ValueError, KeyError, IndexError, TypeError, struct.error) as e:
+        msg = str(e).replace("\n", " ")
+        raise FetchError(f"malformed safetensors data from {URL}: "
+                         f"{type(e).__name__}: {msg}") from None
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp.npz")
     np.savez(tmp, W=d["W"], b=d["b"], x=d["x"], TOKEN_IDS=np.array(TOKEN_IDS))

@@ -90,3 +90,58 @@ def test_extra_cases_gpt2_only_when_cached(tmp_path):
     assert case.a.shape == (16, 768) and case.a.dtype == np.int8
     assert case.w.shape == (768, 3072) and case.w.dtype == np.int8
     assert "real" in case.note
+
+
+class _DroppedBody:
+    """urlopen result whose body read fails mid-transfer."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, *a):
+        import http.client
+        raise http.client.IncompleteRead(b"")
+
+
+def _no_cache(monkeypatch, tmp_path):
+    from tiny_accel import gpt2_matrix
+    monkeypatch.setattr(gpt2_matrix, "cache_path",
+                        lambda cache_dir="": tmp_path / "missing.npz")
+
+
+def test_fetch_dropped_connection_skips_case(monkeypatch, tmp_path, capsys):
+    import urllib.request
+    from tiny_accel import bench
+
+    _no_cache(monkeypatch, tmp_path)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _DroppedBody())
+    assert bench.extra_cases(fetch=True, cache_dir=tmp_path) == []
+    err = capsys.readouterr().err.strip()
+    assert err.startswith("skipping") and "\n" not in err
+
+
+def test_fetch_network_down_bench_main_still_writes(monkeypatch, tmp_path):
+    import urllib.request
+    from tiny_accel import bench
+
+    def down(*a, **k):
+        raise OSError("network down")
+
+    _no_cache(monkeypatch, tmp_path)
+    monkeypatch.setattr(urllib.request, "urlopen", down)
+    out = tmp_path / "res"
+    rc = bench.main(["--fetch", "--backends", "numpy-blas", "--no-decode",
+                     "--repeats", "1", "--out", str(out)])
+    assert rc == 0 and len(list(out.glob("*.json"))) == 1
+
+
+def test_malformed_safetensors_is_fetch_error(tmp_path):
+    import pytest
+    from tiny_accel import gpt2_matrix
+
+    junk = b"\x10\x00\x00\x00\x00\x00\x00\x00" + b"not json at all!" + b"\x00" * 64
+    with pytest.raises(gpt2_matrix.FetchError):
+        gpt2_matrix.load_layer0_fc(tmp_path, fetch=lambda s, e: junk[s:e + 1])
