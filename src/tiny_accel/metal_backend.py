@@ -29,7 +29,7 @@ import numpy as np
 
 from . import golden
 from .backends import Backend, register
-from .reference import K_MAX
+from .reference import K_MAX, check_no_minus_128
 
 GEMV_MAX_M = 8
 TILE = 16
@@ -166,6 +166,7 @@ def _check(a: np.ndarray, w: np.ndarray) -> tuple[int, int, int]:
     assert a.dtype == np.int8 and w.dtype == np.int8, "int8 inputs only"
     assert a.ndim == 2 and w.ndim == 2 and a.shape[1] == w.shape[0]
     assert a.shape[1] <= K_MAX, "int32 accumulator could overflow"
+    check_no_minus_128(a, w)
     return a.shape[0], a.shape[1], w.shape[1]
 
 

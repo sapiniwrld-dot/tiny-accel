@@ -83,3 +83,29 @@ def test_quantize_half_to_even():
 def test_quantize_zero_row():
     q, s = golden.quantize(np.zeros((2, 5), np.float32), -1)
     assert np.all(s == 1.0) and np.all(q == 0)
+
+
+def _minus128_at_k_max():
+    a = np.full((1, K_MAX), -128, np.int8)
+    b = np.full((K_MAX, 1), -128, np.int8)
+    return a, b
+
+
+def test_minus_128_that_could_overflow_is_rejected():
+    a, b = _minus128_at_k_max()
+    with pytest.raises(AssertionError, match="-128"):
+        ref_matmul_int64(a, b)
+
+
+def test_minus_128_rejected_by_numpy_blas():
+    from tiny_accel import golden
+
+    a, b = _minus128_at_k_max()
+    with pytest.raises(AssertionError, match="-128"):
+        golden.int8_matmul(a, b)
+
+
+def test_minus_128_small_k_still_exact():
+    a = np.full((2, 64), -128, np.int8)
+    b = np.full((64, 3), -128, np.int8)
+    assert np.all(ref_matmul_int64(a, b) == 128 * 128 * 64)

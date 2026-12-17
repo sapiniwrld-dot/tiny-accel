@@ -64,3 +64,11 @@ def test_auto_picks_faster_and_is_exact(monkeypatch):
     calls.clear()
     auto(a, w)
     assert calls == ["fast"]  # calibrated once per shape
+
+
+@pytest.mark.skipif(not mb.metal_status()[0], reason="no Metal")
+def test_metal_rejects_minus_128_that_could_overflow():
+    a = np.full((1, K_MAX), -128, np.int8)
+    w = np.full((K_MAX, 1), -128, np.int8)
+    with pytest.raises(AssertionError, match="-128"):
+        mb.metal_matmul(a, w)
