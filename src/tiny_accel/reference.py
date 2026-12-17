@@ -25,7 +25,11 @@ def _check(a: np.ndarray, b: np.ndarray) -> None:
 def ref_matmul_int64(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """int8 x int8 -> int32 using int64 einsum (broadcasts like matmul)."""
     _check(a, b)
-    a64, b64 = a.astype(np.int64), b.astype(np.int64)
+    return int64_product(a.astype(np.int64), b.astype(np.int64)).astype(np.int32)
+
+
+def int64_product(a64: np.ndarray, b64: np.ndarray) -> np.ndarray:
+    """The integer product used by ref_matmul_int64, on int64 inputs."""
     if b64.ndim == 1 or a64.ndim == 1:
         out = np.matmul(a64, b64)
     else:
@@ -33,7 +37,7 @@ def ref_matmul_int64(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         a64 = np.broadcast_to(a64, batch + a64.shape[-2:])
         b64 = np.broadcast_to(b64, batch + b64.shape[-2:])
         out = np.einsum("...mk,...kn->...mn", a64, b64)
-    return out.astype(np.int32)
+    return out
 
 
 def ref_matmul_torch(a: np.ndarray, b: np.ndarray) -> np.ndarray:

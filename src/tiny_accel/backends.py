@@ -18,7 +18,7 @@ from typing import Any, Callable
 import numpy as np
 
 from . import golden, systolic
-from .reference import ref_matmul_int64
+from .reference import int64_product, ref_matmul_int64
 
 
 def _identity(x):
@@ -57,7 +57,7 @@ def check_exact(b: Backend, a: np.ndarray, w: np.ndarray) -> tuple[bool, int]:
 
 def _ref_prepare(a, w):
     a64, w64 = a.astype(np.int64), w.astype(np.int64)
-    return lambda: np.matmul(a64, w64)
+    return lambda: int64_product(a64, w64)
 
 
 def _blas_prepare(a, w):
