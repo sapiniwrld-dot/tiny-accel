@@ -72,3 +72,21 @@ def test_decode_row_checks_against_reference():
         pytest.skip("no checkpoint")
     row = bench.decode_row(tokens=4)
     assert row["exact"] is True and row["tokens_per_s"] > 0
+
+
+def test_extra_cases_gpt2_only_when_cached(tmp_path):
+    import numpy as np
+    from tiny_accel import bench, gpt2_matrix
+
+    assert bench.extra_cases(cache_dir=tmp_path) == []
+    rng = np.random.default_rng(1)
+    np.savez(gpt2_matrix.cache_path(tmp_path),
+             W=rng.standard_normal((768, 3072)).astype(np.float32),
+             b=np.zeros(3072, np.float32),
+             x=rng.standard_normal((16, 768)).astype(np.float32),
+             TOKEN_IDS=np.array(gpt2_matrix.TOKEN_IDS))
+    (case,) = bench.extra_cases(cache_dir=tmp_path)
+    assert case.name == "gpt2-small L0 mlp.c_fc (real weights)"
+    assert case.a.shape == (16, 768) and case.a.dtype == np.int8
+    assert case.w.shape == (768, 3072) and case.w.dtype == np.int8
+    assert "real" in case.note

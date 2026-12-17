@@ -216,6 +216,8 @@ def main(argv=None) -> int:
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--out", default="results")
     ap.add_argument("--no-decode", action="store_true")
+    ap.add_argument("--fetch", action="store_true",
+                    help="download the real GPT-2 matrix (~9.5 MB) if not cached")
     args = ap.parse_args(argv)
 
     all_b = get_backends()
@@ -226,7 +228,7 @@ def main(argv=None) -> int:
               f"choose from {', '.join(all_b)}", file=sys.stderr)
         return 2
     info = machine_info()
-    cases = default_cases(args.suite) + extra_cases()
+    cases = default_cases(args.suite) + extra_cases(args.fetch)
     rows = run(cases, [all_b[n] for n in names], args.repeats)
     dec = None if args.no_decode else decode_row()
 
@@ -255,9 +257,26 @@ def main(argv=None) -> int:
     return 0
 
 
-def extra_cases() -> list[Case]:
-    """Cases that need optional data (filled in by later modules)."""
-    return []
+GPT2_CASE = "gpt2-small L0 mlp.c_fc (real weights)"
+
+
+def extra_cases(fetch: bool = False, cache_dir="data/gpt2") -> list[Case]:
+    """Cases that need optional data: the real GPT-2 matrix, when cached or
+    when `fetch` is set (a failed fetch prints a note and skips the case)."""
+    from . import gpt2_matrix
+
+    if not (fetch or gpt2_matrix.cache_path(cache_dir).exists()):
+        return []
+    try:
+        d = gpt2_matrix.load_layer0_fc(cache_dir)
+    except gpt2_matrix.FetchError as e:
+        print(f"skipping {GPT2_CASE}: {e}", file=sys.stderr)
+        return []
+    xq, _, wq, _ = gpt2_matrix.quantized(d)
+    return [Case(GPT2_CASE, xq, wq,
+                 f"real GPT-2 small weights ({gpt2_matrix.REPO}@"
+                 f"{gpt2_matrix.COMMIT[:12]}), 16 tokens; "
+                 f"{gpt2_matrix.LABEL}")]
 
 
 if __name__ == "__main__":
