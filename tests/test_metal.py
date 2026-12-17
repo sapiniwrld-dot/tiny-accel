@@ -72,3 +72,23 @@ def test_metal_rejects_minus_128_that_could_overflow():
     w = np.full((K_MAX, 1), -128, np.int8)
     with pytest.raises(AssertionError, match="-128"):
         mb.metal_matmul(a, w)
+
+
+@needs_metal
+@pytest.mark.parametrize("M,K,N", [(65, 47, 50257), (130, 1, 5), (130, 33, 70)])
+def test_metal_tiled_exact_beyond_one_tile_row(M, K, N):
+    """Tiled kernel (M > GEMV_MAX_M) with more than one 64-row tile, and the
+    GPT-2 vocabulary width, which is not a multiple of the 64-column tile."""
+    assert M > mb.GEMV_MAX_M
+    a, w = rand_i8(M, K), rand_i8(K, N)
+    assert np.array_equal(mb.metal_matmul(a, w), ref_matmul_int64(a, w))
+
+
+def test_auto_without_metal_uses_cpu_only(monkeypatch):
+    monkeypatch.setattr(mb, "metal_status", lambda: (False, "no MPS device"))
+    b = mb.make_auto_backend()
+    assert b.available is True
+    assert list(b.matmul.options) == ["numpy-blas"]
+    a, w = rand_i8(5, 40), rand_i8(40, 7)
+    assert np.array_equal(b.matmul(a, w), ref_matmul_int64(a, w))
+    assert b.matmul.choice[(5, 40, 7)] == "numpy-blas"
