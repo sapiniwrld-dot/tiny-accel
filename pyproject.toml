@@ -22,6 +22,12 @@ build-backend = "uv_build"
 dev = [
     "pytest>=9.2.0",
 ]
+mac = [
+    "coremltools>=9.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "network: fetches from the internet (needs TINY_ACCEL_NETWORK=1)",
+]

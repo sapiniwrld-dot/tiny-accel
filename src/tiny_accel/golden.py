@@ -28,7 +28,12 @@ QMAX = 127
 # ---------------------------------------------------------------- int8 core
 
 def quantize(x: np.ndarray, axis: int):
-    """Symmetric int8 quantization with one scale per slice along `axis`."""
+    """Symmetric int8 quantization with one scale per slice along `axis`.
+
+    The input is cast to float32 first, so the result does not depend on
+    the caller's dtype (float64 division can round differently).
+    """
+    x = np.asarray(x, dtype=np.float32)
     amax = np.max(np.abs(x), axis=axis, keepdims=True)
     scale = np.where(amax > 0, amax / QMAX, 1.0).astype(np.float32)
     q = np.clip(np.rint(x / scale), -QMAX, QMAX).astype(np.int8)
@@ -44,6 +49,10 @@ def int8_matmul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     assert a.dtype == np.int8 and b.dtype == np.int8
     k = a.shape[-1]
     assert k * QMAX * QMAX < 2**31, "int32 accumulator could overflow"
+    if k * 128 * 128 >= 2**31:  # only -128 (never made by quantize) can overflow
+        assert a.min() > -128 and b.min() > -128, (
+            "int8 -128 at this K could overflow the int32 accumulator; "
+            "inputs must be in [-127, 127]")
     out = np.matmul(a.astype(np.float64), b.astype(np.float64))
     return out.astype(np.int32)
 
