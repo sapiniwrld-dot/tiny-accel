@@ -28,7 +28,12 @@ QMAX = 127
 # ---------------------------------------------------------------- int8 core
 
 def quantize(x: np.ndarray, axis: int):
-    """Symmetric int8 quantization with one scale per slice along `axis`."""
+    """Symmetric int8 quantization with one scale per slice along `axis`.
+
+    The input is cast to float32 first, so the result does not depend on
+    the caller's dtype (float64 division can round differently).
+    """
+    x = np.asarray(x, dtype=np.float32)
     amax = np.max(np.abs(x), axis=axis, keepdims=True)
     scale = np.where(amax > 0, amax / QMAX, 1.0).astype(np.float32)
     q = np.clip(np.rint(x / scale), -QMAX, QMAX).astype(np.int8)
