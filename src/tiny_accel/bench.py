@@ -178,6 +178,10 @@ def _fmt_s(s):
     return f"{s * 1e3:.3f} ms" if s < 1 else f"{s:.2f} s"
 
 
+def _fmt_g(x):
+    return "-" if x is None else f"{x:.3g}"
+
+
 def table(rows: list[dict]) -> str:
     out = ["| case | backend | M×K×N | full cost (e2e) | compute only | "
            "GOP/s e2e | GOP/s compute | exact |",
@@ -193,8 +197,32 @@ def table(rows: list[dict]) -> str:
             ex = r.get("exact_label", "n/a")
         out.append(f"| {r['case']} | {r['backend']} | {shape} | "
                    f"{_fmt_s(r['e2e_median_s'])} | {_fmt_s(r['compute_median_s'])} | "
-                   f"{r['gops_e2e']:.3g} | {r['gops_compute']:.3g} | {ex} |")
+                   f"{_fmt_g(r['gops_e2e'])} | {_fmt_g(r['gops_compute'])} | {ex} |")
     return "\n".join(out)
+
+
+def coreml_row(d: dict, units: str = "ALL", repeats: int = 5) -> dict:
+    """Core ML fp16 row for the real GPT-2 matrix (float in, float out).
+
+    Full cost is one predict() call; there is no separate compute-only time.
+    """
+    from .coreml_compare import run_coreml
+
+    M, K = d["x"].shape
+    N = d["W"].shape[1]
+    r = run_coreml(d["W"], d["b"], d["x"], units, repeats=repeats)
+    macs = M * K * N
+    row = {"backend": f"coreml-{units}", "case": GPT2_CASE, "M": M, "K": K,
+           "N": N, "e2e_median_s": r["median_s"], "e2e_min_s": None,
+           "compute_median_s": None, "gops_e2e": 2 * macs / r["median_s"] / 1e9,
+           "gops_compute": None, "exact": None, "exact_label": "n/a (fp16)",
+           "max_abs_diff": None, "max_rel_err_vs_float": r["max_rel_err"],
+           "repeats": repeats, "skipped_reason": "",
+           "note": "Core ML fp16, includes bias add; float x in, float y out. "
+                   "W is compiled into the model (resident), so only x is sent "
+                   "per call: compare with the int8 compute-only column, not "
+                   "with int8 full cost, which sends W every call"}
+    return row
 
 
 def _out_path(out_dir: Path, chip: str) -> Path:
@@ -216,6 +244,9 @@ def main(argv=None) -> int:
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--out", default="results")
     ap.add_argument("--no-decode", action="store_true")
+    ap.add_argument("--coreml", nargs="?", const="ALL", default=None,
+                    metavar="UNITS", help="add a Core ML fp16 row on the real "
+                    "GPT-2 matrix (ALL, CPU_ONLY, CPU_AND_GPU, CPU_AND_NE)")
     ap.add_argument("--fetch", action="store_true",
                     help="download the real GPT-2 matrix (~9.5 MB) if not cached")
     args = ap.parse_args(argv)
@@ -230,6 +261,8 @@ def main(argv=None) -> int:
     info = machine_info()
     cases = default_cases(args.suite) + extra_cases(args.fetch)
     rows = run(cases, [all_b[n] for n in names], args.repeats)
+    if args.coreml:
+        rows += _coreml_rows(args.coreml, args.fetch, args.repeats)
     dec = None if args.no_decode else decode_row()
 
     print(f"MEASURED on: {info['chip']}, {info['memory_gb']} GB, {info['os']}, "
@@ -258,6 +291,25 @@ def main(argv=None) -> int:
 
 
 GPT2_CASE = "gpt2-small L0 mlp.c_fc (real weights)"
+
+
+def _coreml_rows(units: str, fetch: bool, repeats: int) -> list[dict]:
+    from . import gpt2_matrix
+    from .coreml_compare import coreml_status
+
+    ok, why = coreml_status()
+    if not ok:
+        print(f"skipping Core ML: {why}", file=sys.stderr)
+        return []
+    if not (fetch or gpt2_matrix.cache_path("data/gpt2").exists()):
+        print("skipping Core ML: GPT-2 matrix not cached (add --fetch)",
+              file=sys.stderr)
+        return []
+    try:
+        return [coreml_row(gpt2_matrix.load_layer0_fc(), units, repeats)]
+    except gpt2_matrix.FetchError as e:
+        print(f"skipping Core ML: {e}", file=sys.stderr)
+        return []
 
 
 def extra_cases(fetch: bool = False, cache_dir="data/gpt2") -> list[Case]:
