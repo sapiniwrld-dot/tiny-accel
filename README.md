@@ -288,30 +288,38 @@ To run it on your own Mac, for example an M4 Mac mini, follow
 until someone runs it.
 
 **M2 results** (Apple M2, 8 GB, `bench --suite full --fetch --coreml`; full
-file: [results/apple-m2-20261217-115446.json](results/apple-m2-20261217-115446.json)).
+file: [results/apple-m2-20261217-134740.json](results/apple-m2-20261217-134740.json)).
 Full-cost median per call; every int8 row is bit-exact:
 
 | case | M×K×N | numpy-blas | metal | auto | metal compute only |
 |---|---|---:|---:|---:|---:|
-| tiny-gpt qkv (decode) | 1×128×384 | 0.025 ms | 0.589 ms | 0.024 ms | 0.199 ms |
-| tiny-gpt mlp out (decode) | 1×512×128 | 0.031 ms | 0.715 ms | 0.026 ms | 0.291 ms |
-| tiny-gpt head (decode) | 1×128×65 | 0.013 ms | 0.640 ms | 0.008 ms | 0.219 ms |
-| gpt2 mlp fc, 1 token | 1×768×3072 | 0.987 ms | 1.211 ms | 1.033 ms | 0.525 ms |
-| gpt2 mlp fc, 64 tokens | 64×768×3072 | 2.452 ms | 3.997 ms | 2.117 ms | 1.292 ms |
-| gpt2 head, 1 token | 1×768×50257 | 27.921 ms | 4.325 ms | 3.730 ms | 1.908 ms |
-| gpt2 mlp fc, 256 tokens | 256×768×3072 | 5.100 ms | 4.736 ms | 4.716 ms | 4.132 ms |
-| gpt2-small L0 mlp.c_fc (real weights) | 16×768×3072 | 1.535 ms | 1.877 ms | 1.401 ms | 1.289 ms |
+| tiny-gpt qkv (decode) | 1×128×384 | 0.024 ms | 0.674 ms | 0.022 ms | 0.221 ms |
+| tiny-gpt mlp out (decode) | 1×512×128 | 0.026 ms | 0.789 ms | 0.031 ms | 0.307 ms |
+| tiny-gpt head (decode) | 1×128×65 | 0.013 ms | 0.706 ms | 0.008 ms | 0.238 ms |
+| gpt2 mlp fc, 1 token | 1×768×3072 | 1.014 ms | 1.113 ms | 0.992 ms | 0.590 ms |
+| gpt2 mlp fc, 64 tokens | 64×768×3072 | 2.261 ms | 4.000 ms | 2.393 ms | 1.228 ms |
+| gpt2 head, 1 token | 1×768×50257 | 29.632 ms | 3.682 ms | 3.656 ms | 1.830 ms |
+| gpt2 mlp fc, 256 tokens | 256×768×3072 | 5.374 ms | 4.884 ms | 4.807 ms | 4.188 ms |
+| gpt2-small L0 mlp.c_fc (real weights) | 16×768×3072 | 1.532 ms | 1.830 ms | 1.403 ms | 1.309 ms |
 
 On the M2, Metal loses to the CPU on every small decode shape: each call
 has a GPU floor of about 0.2 ms even when the data is already resident.
 Metal also loses on the 1-, 16- and 64-token GPT-2 MLP shapes at full
-cost. It wins clearly on the GPT-2 vocabulary head, at 4.3 ms against
-27.9 ms. `auto` follows the faster side on every shape. Shapes with
-`gpt2` are random int8 data. The `real weights` row is one real GPT-2
-small matrix, layer 0 `mlp.c_fc` from `openai-community/gpt2` at a pinned
-commit. It is one matrix, not the full model.
+cost. It wins clearly on the GPT-2 vocabulary head, at 3.7 ms against
+29.6 ms, and slightly at 256 tokens. `auto` stays with the faster side,
+within run-to-run noise.
 
-In the same run, Core ML (fp16, `--coreml`) took 0.153 ms on the real
+**Noise.** Metal's full-cost time varies between runs: on the M2, the
+64-token shape took between 2.3 and 5.4 ms in different runs. Run the
+bench two or three times before trusting a difference smaller than about
+2x on mid-size shapes. Which side wins was the same in every run.
+
+The `gpt2 …` rows use random int8 data with GPT-2 small shapes. The
+`gpt2-small … (real weights)` row is one real GPT-2 small matrix: layer 0
+`mlp.c_fc` from `openai-community/gpt2` at a pinned commit. It is one
+matrix, not the full model.
+
+In the same run, Core ML (fp16, `--coreml`) took 0.156 ms on the real
 GPT-2 matrix, with a relative error of 1.4e-4 against float. That time is
 not comparable with the full-cost columns: Core ML compiles the weights
 into the model, so only `x` crosses per call. The int8 path's error

@@ -12,8 +12,8 @@ labelled that way.
 ## 1. Prerequisites
 
 - macOS on Apple Silicon.
-- Xcode Command Line Tools (for the Metal compiler used by the `metal`
-  backend):
+- Xcode Command Line Tools, for `git`. The `metal` backend does not need
+  them: PyTorch compiles its kernels at run time through macOS itself.
 
   ```bash
   xcode-select --install
@@ -100,8 +100,8 @@ file.
 The JSON holds:
 
 - `kind`: always `"MEASURED"`.
-- `machine`: chip, memory, macOS, Python, numpy and torch versions, and
-  whether MPS is available.
+- `machine`: chip, memory, macOS version (`os`), Python, numpy and torch
+  versions, and whether MPS is available.
 - `rows`: one per (case, backend):
   - `e2e_median_s`: **full cost**. int8 numpy arrays in, int32 numpy array
     out, every call. This includes conversions, uploads to the GPU, the
@@ -112,10 +112,11 @@ The JSON holds:
   - `exact`: `true` when the int32 result equals the integer reference bit
     for bit.
   - `skipped_reason`: why a row was not run. For example, the
-    cycle-level simulator skips large shapes.
-- `decode`: tokens per second of the int8 KV-cache decode of the tiny GPT,
-  and whether it is bit-exact against a decode that uses the integer
-  reference.
+    cycle-level simulator skips large shapes. `error: …` means that backend
+    failed on that case; the other rows still ran.
+- `decode`: tokens per second of the int8 KV-cache decode of the tiny GPT
+  (median of `runs` timed runs after one warm-up), and whether it is
+  bit-exact against a decode that uses the integer reference.
 
 **exact vs "n/a (fp16)".** Every int8 backend must produce exactly the same
 int32 accumulators as the integer reference. `exact: yes` means it did, and
@@ -137,7 +138,7 @@ This prints the M2 and M4 full-cost times side by side, by case and
 backend. Replace the two paths with your files:
 
 ```bash
-uv run python - results/apple-m2-20261217-115446.json results/<your-file>.json <<'EOF'
+uv run python - results/apple-m2-20261217-134740.json results/<your-file>.json <<'EOF'
 import json, sys
 a, b = (json.load(open(p)) for p in sys.argv[1:3])
 print(a["machine"]["chip"], "vs", b["machine"]["chip"])
@@ -154,7 +155,9 @@ EOF
 ```
 
 `x2.00` means the second machine took half the time. Compare runs of the
-same suite. The real GPT-2 row only appears in runs that had the matrix
+same suite. Metal's full-cost time varies up to about 2x between runs on
+mid-size shapes (seen on the M2), so run the bench two or three times and
+compare the typical value, not one run. The real GPT-2 row only appears in runs that had the matrix
 cached or used `--fetch`.
 
 `measure_gpu` prints tokens per second and does not write a file. Write
