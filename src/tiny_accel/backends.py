@@ -106,3 +106,7 @@ def get_backends() -> dict[str, Backend]:
         b = f()
         out[b.name] = b
     return out
+
+
+# Registers "metal" and "auto". Imported last: it needs Backend/register.
+from . import metal_backend  # noqa: E402,F401
