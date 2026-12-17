@@ -91,3 +91,55 @@ def test_real_layer0_shapes(tmp_path):
     # ln_1 output: each row has mean ~ ln bias mean, not raw embeddings
     again = load_layer0_fc(cache_dir=tmp_path, fetch=lambda s, e: 1 / 0)
     np.testing.assert_array_equal(again["W"], d["W"])  # served from cache
+
+
+def _tiny_gpt2_bytes():
+    """Same tensor names as GPT-2, tiny widths; wte tall enough for TOKEN_IDS."""
+    from tiny_accel.gpt2_matrix import TOKEN_IDS
+
+    rng = np.random.default_rng(2)
+    f = lambda *s: rng.standard_normal(s).astype(np.float32)
+    return _safetensors_bytes({
+        "wte.weight": f(max(TOKEN_IDS) + 1, 4), "wpe.weight": f(16, 4),
+        "h.0.ln_1.weight": f(4), "h.0.ln_1.bias": f(4),
+        "h.0.mlp.c_fc.weight": f(4, 6), "h.0.mlp.c_fc.bias": f(6)})
+
+
+def test_corrupt_cache_is_refetched(tmp_path):
+    from tiny_accel import gpt2_matrix
+
+    gpt2_matrix.cache_path(tmp_path).write_bytes(b"not a zip file")
+    d = load_layer0_fc(tmp_path, fetch=_byte_fetcher(_tiny_gpt2_bytes()))
+    assert d["W"].shape == (4, 6) and d["x"].shape == (16, 4)
+    again = load_layer0_fc(tmp_path, fetch=lambda s, e: 1 / 0)  # cache now valid
+    np.testing.assert_array_equal(again["W"], d["W"])
+    assert not list(tmp_path.glob("*.tmp*"))  # no temp files left behind
+
+
+class _FullBody:
+    """A server that ignores Range: status 200, records how much is read."""
+
+    status = 200
+
+    def __init__(self, log):
+        self.log = log
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self, n=-1):
+        self.log.append(n)
+        return b"x" * (10**6 if n is None or n < 0 else n)
+
+
+def test_ignored_range_is_rejected_without_reading_body(monkeypatch):
+    import urllib.request
+
+    log = []
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: _FullBody(log))
+    with pytest.raises(FetchError, match="ignored the byte range"):
+        http_fetcher("https://example.invalid/m.safetensors")(100, 107)
+    assert all(n is not None and 0 <= n <= 9 for n in log)  # never the whole body

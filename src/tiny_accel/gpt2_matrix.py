@@ -14,6 +14,8 @@ import argparse
 import http.client
 import json
 import struct
+import tempfile
+import zipfile
 import sys
 import urllib.error
 import urllib.request
@@ -32,6 +34,10 @@ URL = f"https://huggingface.co/{REPO}/resolve/{COMMIT}/model.safetensors"
 TOKEN_IDS = [464, 2068, 7586, 21831, 18045, 625, 262, 16931,
              3290, 13, 198, 40, 588, 284, 1332, 4981]
 LN_EPS = 1e-5
+# Repo root (the package is installed in editable mode by uv sync), so the
+# cache is found whatever the current directory is.
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CACHE = ROOT / "data" / "gpt2"
 LABEL = "one matrix of GPT-2 layer 0 — not the full model"
 
 Fetch = Callable[[int, int], bytes]  # (start, end inclusive) -> bytes
@@ -47,7 +53,11 @@ def http_fetcher(url: str, timeout: float = 30.0) -> Fetch:
         req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                data = r.read()
+                if getattr(r, "status", 206) != 206:
+                    # A 200 here is the whole file (~548 MB): don't read it.
+                    raise FetchError(f"server ignored the byte range for {url} "
+                                     f"(HTTP {r.status}, wanted 206)")
+                data = r.read(end - start + 2)  # one extra byte detects overrun
         except (urllib.error.URLError, OSError, ValueError,
                 http.client.HTTPException) as e:
             reason = str(getattr(e, "reason", e)).replace("\n", " ")
@@ -94,20 +104,25 @@ def _layer_norm(x, g, b, eps=LN_EPS):
     return ((x - mu) / np.sqrt(var + eps) * g + b).astype(np.float32)
 
 
-def cache_path(cache_dir) -> Path:
+def cache_path(cache_dir=DEFAULT_CACHE) -> Path:
     return Path(cache_dir) / f"layer0_fc-{COMMIT[:12]}.npz"
 
 
-def load_layer0_fc(cache_dir="data/gpt2", fetch: Fetch | None = None) -> dict:
+def load_layer0_fc(cache_dir=DEFAULT_CACHE, fetch: Fetch | None = None) -> dict:
     """W (768,3072), b, x (16,768) = ln_1(wte[TOKEN_IDS] + wpe[0:16]).
 
-    Served from the .npz cache when present; otherwise fetched and cached.
+    Served from the .npz cache when present and readable; otherwise (no
+    cache, or a corrupt one) fetched and cached.
     """
     path = cache_path(cache_dir)
     if path.exists():
-        z = np.load(path)
-        return {"W": z["W"], "b": z["b"], "x": z["x"],
-                "TOKEN_IDS": [int(t) for t in z["TOKEN_IDS"]], "commit": COMMIT}
+        try:
+            with np.load(path) as z:
+                return {"W": z["W"], "b": z["b"], "x": z["x"],
+                        "TOKEN_IDS": [int(t) for t in z["TOKEN_IDS"]],
+                        "commit": COMMIT}
+        except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile):
+            pass  # corrupt cache: fetch again and overwrite it
     fetch = fetch or http_fetcher(URL)
     try:
         header, off = read_header(fetch)
@@ -122,9 +137,15 @@ def load_layer0_fc(cache_dir="data/gpt2", fetch: Fetch | None = None) -> dict:
         raise FetchError(f"malformed safetensors data from {URL}: "
                          f"{type(e).__name__}: {msg}") from None
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp.npz")
-    np.savez(tmp, W=d["W"], b=d["b"], x=d["x"], TOKEN_IDS=np.array(TOKEN_IDS))
-    tmp.replace(path)
+    # Unique temp name, so two runs at once can't clash; atomic replace.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.stem + ".",
+                                     suffix=".tmp.npz", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        np.savez(tmp, W=d["W"], b=d["b"], x=d["x"], TOKEN_IDS=np.array(TOKEN_IDS))
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return d
 
 
@@ -165,7 +186,7 @@ def demo(backend_names: list[str] | None = None, d: dict | None = None) -> list[
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--backends", default="")
-    ap.add_argument("--cache", default="data/gpt2")
+    ap.add_argument("--cache", default=str(DEFAULT_CACHE))
     args = ap.parse_args(argv)
     try:
         d = load_layer0_fc(args.cache)
