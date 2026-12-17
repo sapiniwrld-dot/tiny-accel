@@ -167,7 +167,11 @@ def _check(a: np.ndarray, w: np.ndarray) -> tuple[int, int, int]:
     assert a.ndim == 2 and w.ndim == 2 and a.shape[1] == w.shape[0]
     assert a.shape[1] <= K_MAX, "int32 accumulator could overflow"
     check_no_minus_128(a, w)
-    return a.shape[0], a.shape[1], w.shape[1]
+    M, K, N = a.shape[0], a.shape[1], w.shape[1]
+    # The kernels index with 32-bit uint.
+    assert max(M * K, K * N, M * N) < 2**32, (
+        "matrix too large for the Metal kernels (an index would pass 2**32)")
+    return M, K, N
 
 
 def _upload(a, w):

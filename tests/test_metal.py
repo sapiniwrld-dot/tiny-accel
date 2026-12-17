@@ -92,3 +92,13 @@ def test_auto_without_metal_uses_cpu_only(monkeypatch):
     a, w = rand_i8(5, 40), rand_i8(40, 7)
     assert np.array_equal(b.matmul(a, w), ref_matmul_int64(a, w))
     assert b.matmul.choice[(5, 40, 7)] == "numpy-blas"
+
+
+def test_metal_refuses_shapes_past_uint32_indexing():
+    """The kernels index with uint; K*N >= 2**32 would wrap. Zero-stride
+    views give the shape without allocating 5 GB."""
+    K, N = 100_000, 50_000
+    a = np.broadcast_to(np.int8(1), (1, K))
+    w = np.broadcast_to(np.int8(1), (K, N))
+    with pytest.raises(AssertionError, match="2\\*\\*32"):
+        mb._check(a, w)
