@@ -30,7 +30,11 @@ import numpy as np
 
 from .backends import Backend, check_exact, get_backends
 
-CHECKPOINT = Path("checkpoints/model.pt")
+# Repo root (uv sync installs the package in editable mode), so the checkpoint
+# is found whatever the current directory is.
+ROOT = Path(__file__).resolve().parents[2]
+CHECKPOINT = ROOT / "checkpoints" / "model.pt"
+DECODE_RUNS = 3  # timed decode runs, after one untimed warm-up
 SLOW_S = 0.5  # one run slower than this: don't repeat it
 
 
@@ -60,7 +64,8 @@ def machine_info() -> dict:
         "chip": _sysctl("machdep.cpu.brand_string") or platform.processor()
                 or platform.machine(),
         "memory_gb": round(int(mem) / 2**30, 1) if mem.isdigit() else None,
-        "os": f"{platform.system()} {platform.mac_ver()[0] or platform.release()}",
+        "os": (f"macOS {platform.mac_ver()[0]}" if platform.mac_ver()[0]
+               else f"{platform.system()} {platform.release()}"),
         "python": platform.python_version(),
         "numpy": np.__version__,
         "torch": torch.__version__,
@@ -132,10 +137,16 @@ def run(cases: list[Case], backends: list[Backend], repeats: int = 5) -> list[di
                 r["skipped_reason"] = (f"too slow: {macs:,} MACs > "
                                        f"{b.max_macs:,} limit")
                 continue
-            r["exact"], r["max_abs_diff"] = check_exact(b, c.a, c.w)
-            med, mn, n = _time(lambda: b.matmul(c.a, c.w), repeats)
-            closure = b.prepare(c.a, c.w)
-            cmed, _, _ = _time(closure, repeats)
+            try:
+                r["exact"], r["max_abs_diff"] = check_exact(b, c.a, c.w)
+                med, mn, n = _time(lambda: b.matmul(c.a, c.w), repeats)
+                closure = b.prepare(c.a, c.w)
+                cmed, _, _ = _time(closure, repeats)
+            except Exception as e:  # one failing backend must not lose the run
+                msg = str(e).replace("\n", " ")
+                r.update(exact=None, max_abs_diff=None,
+                         skipped_reason=f"error: {type(e).__name__}: {msg}")
+                continue
             r.update(e2e_median_s=med, e2e_min_s=mn, compute_median_s=cmed,
                      repeats=n, gops_e2e=2 * macs / med / 1e9,
                      gops_compute=2 * macs / cmed / 1e9)
@@ -151,6 +162,7 @@ def decode_row(tokens: int = 128) -> dict:
 
     row = {"backend": "numpy-blas", "case": "tiny-gpt int8 KV decode",
            "tokens": tokens, "seconds": None, "tokens_per_s": None,
+           "runs": 0,
            "exact": None, "skipped_reason": ""}
     if not CHECKPOINT.exists():
         row["skipped_reason"] = "no checkpoint"
@@ -163,11 +175,16 @@ def decode_row(tokens: int = 128) -> dict:
         return [golden.decode_step(t, cache, P, cfg, ops) for t in ids]
 
     fast = golden.Int8Ops(P, cfg)
-    t = time.perf_counter()
-    got = decode(fast)
-    sec = time.perf_counter() - t
+    decode(fast)  # warm-up, not timed
+    secs = []
+    for _ in range(DECODE_RUNS):
+        t = time.perf_counter()
+        got = decode(fast)
+        secs.append(time.perf_counter() - t)
+    sec = statistics.median(secs)
     want = decode(golden.Int8Ops(P, cfg, int_matmul=ref_matmul_int64))
     row.update(tokens=len(ids), seconds=sec, tokens_per_s=len(ids) / sec,
+               runs=DECODE_RUNS,
                exact=all(np.array_equal(g, w) for g, w in zip(got, want)))
     return row
 
@@ -278,7 +295,8 @@ def main(argv=None) -> int:
             print(f"\ntiny-gpt decode: skipped ({dec['skipped_reason']})")
         else:
             print(f"\ntiny-gpt int8 KV decode (golden, numpy-blas): "
-                  f"{dec['tokens_per_s']:.0f} tok/s over {dec['tokens']} tokens, "
+                  f"{dec['tokens_per_s']:.0f} tok/s over {dec['tokens']} tokens "
+                  f"(median of {dec['runs']} runs after a warm-up), "
                   f"bit-exact vs integer reference: {dec['exact']}")
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -293,7 +311,8 @@ def main(argv=None) -> int:
 GPT2_CASE = "gpt2-small L0 mlp.c_fc (real weights)"
 
 
-def _coreml_rows(units: str, fetch: bool, repeats: int) -> list[dict]:
+def _coreml_rows(units: str, fetch: bool, repeats: int,
+                 cache_dir=None) -> list[dict]:
     from . import gpt2_matrix
     from .coreml_compare import coreml_status
 
@@ -301,22 +320,24 @@ def _coreml_rows(units: str, fetch: bool, repeats: int) -> list[dict]:
     if not ok:
         print(f"skipping Core ML: {why}", file=sys.stderr)
         return []
-    if not (fetch or gpt2_matrix.cache_path("data/gpt2").exists()):
+    cache_dir = cache_dir or gpt2_matrix.DEFAULT_CACHE
+    if not (fetch or gpt2_matrix.cache_path(cache_dir).exists()):
         print("skipping Core ML: GPT-2 matrix not cached (add --fetch)",
               file=sys.stderr)
         return []
     try:
-        return [coreml_row(gpt2_matrix.load_layer0_fc(), units, repeats)]
+        return [coreml_row(gpt2_matrix.load_layer0_fc(cache_dir), units, repeats)]
     except gpt2_matrix.FetchError as e:
         print(f"skipping Core ML: {e}", file=sys.stderr)
         return []
 
 
-def extra_cases(fetch: bool = False, cache_dir="data/gpt2") -> list[Case]:
+def extra_cases(fetch: bool = False, cache_dir=None) -> list[Case]:
     """Cases that need optional data: the real GPT-2 matrix, when cached or
     when `fetch` is set (a failed fetch prints a note and skips the case)."""
     from . import gpt2_matrix
 
+    cache_dir = cache_dir or gpt2_matrix.DEFAULT_CACHE
     if not (fetch or gpt2_matrix.cache_path(cache_dir).exists()):
         return []
     try:

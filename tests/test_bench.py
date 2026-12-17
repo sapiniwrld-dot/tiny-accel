@@ -95,6 +95,8 @@ def test_extra_cases_gpt2_only_when_cached(tmp_path):
 class _DroppedBody:
     """urlopen result whose body read fails mid-transfer."""
 
+    status = 206
+
     def __enter__(self):
         return self
 
@@ -145,3 +147,49 @@ def test_malformed_safetensors_is_fetch_error(tmp_path):
     junk = b"\x10\x00\x00\x00\x00\x00\x00\x00" + b"not json at all!" + b"\x00" * 64
     with pytest.raises(gpt2_matrix.FetchError):
         gpt2_matrix.load_layer0_fc(tmp_path, fetch=lambda s, e: junk[s:e + 1])
+
+
+def test_backend_error_becomes_skipped_row_not_crash():
+    def broken(a, w):
+        raise RuntimeError("GPU out of memory")
+
+    bad = Backend("broken", broken, True)
+    good = get_backends()["numpy-blas"]
+    rows = bench.run([tiny_case()], [bad, good], repeats=1)
+    assert rows[0]["skipped_reason"] == "error: RuntimeError: GPU out of memory"
+    assert rows[1]["exact"] is True and rows[1]["e2e_median_s"] > 0
+
+
+def test_decode_row_warms_up_and_reports_median_of_runs(monkeypatch):
+    import pytest
+    from tiny_accel import golden
+
+    if not bench.CHECKPOINT.exists():
+        pytest.skip("no checkpoint")
+    calls = []
+    real = golden.decode_step
+    monkeypatch.setattr(golden, "decode_step",
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    row = bench.decode_row(tokens=4)
+    assert row["runs"] == 3 and row["exact"] is True
+    assert len(calls) == 4 * (1 + 3 + 1)  # warm-up, 3 timed, reference
+
+
+def test_default_paths_do_not_depend_on_cwd(tmp_path, monkeypatch):
+    from pathlib import Path
+    from tiny_accel import gpt2_matrix
+
+    repo = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    assert bench.CHECKPOINT == repo / "checkpoints" / "model.pt"
+    assert gpt2_matrix.cache_path().parent == repo / "data" / "gpt2"
+
+
+def test_machine_info_labels_macos_version():
+    import platform
+    import pytest
+
+    if platform.system() != "Darwin":
+        pytest.skip("macOS only")
+    info = bench.machine_info()
+    assert info["os"] == f"macOS {platform.mac_ver()[0]}"
