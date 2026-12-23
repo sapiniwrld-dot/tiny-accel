@@ -135,7 +135,7 @@ Each layer is checked against the one below it:
 | int8 KV-cache decode vs full recompute (128 tokens) | max \|logit diff\| **0.00e+00**, top-1 agreement 100.00% |
 | Compiler schedule vs matmuls the golden model actually issues | `True` (decode and prefill; MAC count matches) |
 | Native C/NEON int8 decoder vs int8 golden model (random weights) | Same scheme, not bit-exact: rounding flips move logits by up to ~1.5% of the largest logit |
-| Test suite | **55 passed** (`uv run --group qwen-test pytest -q`; 46 without the Qwen reference tests) |
+| Test suite | **75 passed** (`uv run --group qwen-test pytest -q`; 46 without the Qwen tests) |
 
 The int8 model still writes plausible pseudo-Shakespeare (from `evaluate`):
 
@@ -331,10 +331,27 @@ are bit-identical.
 ```bash
 ollama pull qwen3.5:4b
 uv run --group qwen python -m tiny_accel.qwen "What is a systolic array?"
-uv run --group qwen-test pytest -q tests/test_qwen.py
+uv run --group qwen-test pytest -q tests/test_qwen.py tests/test_qwen_server.py
 ```
 
-Text only, greedy decoding, macOS on Apple Silicon only.
+Text only, macOS on Apple Silicon only. The command above decodes greedily.
+
+### Chat server
+
+`qwen_server.py` puts an OpenAI-compatible API in front of the decoder, so
+existing clients can use it:
+
+```bash
+uv run --group qwen python -m tiny_accel.qwen_server
+# then point a client at http://127.0.0.1:11435/v1, model "qwen3.5:4b"
+```
+
+It serves `/v1/models` and `/v1/chat/completions`, plain or streaming, with
+temperature, top_p, presence_penalty, max_tokens, stop and seed. Tools, images
+and thinking are refused with a clear error. Requests run one at a time. There
+is no password, so it only listens on this machine unless `--host` is given.
+On an 8 GB Mac the first request after loading can be slow (30 s in one run,
+against 3.6 s for the next).
 
 ---
 
