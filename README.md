@@ -325,7 +325,9 @@ explains the wide range.
 The 4-bit weights are used in place from the memory-mapped model files, so the
 decoder's private memory is **0.95 GB** (it was 3.08 GB with a repacked copy),
 and logits are bit-identical to that version. The other ~2 GB is file cache,
-which macOS can drop without swapping but must reread from disk when needed. In
+which macOS can drop without swapping but must reread from disk when needed. On
+a full 8 GB Mac that can make answers many times slower; see
+[`docs/qwen-server.md`](docs/qwen-server.md). In
 paired runs, generation went from 3.5 and 15.6 tok/s to 14.7 and 14.2 tok/s.
 
 Prompts are read in batches of up to 32 tokens, so each weight is fetched and
@@ -357,7 +359,8 @@ temperature, top_p, presence_penalty, max_tokens, stop and seed. Tools, images
 and thinking are refused with a clear error. Requests run one at a time. There
 is no password, so it only listens on this machine unless `--host` is given.
 The first answer after loading is slower, because the weights are still being
-read from disk: 5.6 s against 2.1 s for the same question again.
+read from disk: 5.6 s against 2.1 s for the same question again. Setup, starting
+it at login and connecting a client: [`docs/qwen-server.md`](docs/qwen-server.md).
 
 ---
 
