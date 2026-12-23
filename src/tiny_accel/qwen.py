@@ -44,10 +44,10 @@ def load_library() -> ctypes.CDLL:
     lib.qw_set_fp4.argtypes = [p, i, i, i, i, p, p]
     lib.qw_set_f32.argtypes = [p, i, i, i, p]
     lib.qw_set_head.argtypes = [p, p]
-    lib.qw_step.argtypes = [p, i, p]
+    lib.qw_eval.argtypes = [p, p, i, p]
     lib.qw_reset.argtypes = lib.qw_free.argtypes = [p]
     for fn in (lib.qw_add_layer, lib.qw_set_fp4, lib.qw_set_f32,
-               lib.qw_set_head, lib.qw_step, lib.qw_reset, lib.qw_free):
+               lib.qw_set_head, lib.qw_eval, lib.qw_reset, lib.qw_free):
         fn.restype = None
     return lib
 
@@ -102,7 +102,7 @@ def to_f32(a: np.ndarray) -> np.ndarray:
 
 
 class QwenDecoder:
-    """Greedy or sampled text decoding, one token at a time.
+    """Text decoding with batched prompt reading.
 
     `get(name)` returns the arrays of one weight: a dict with the tensor and,
     for NVFP4 matrices, a second entry named `<name>.scale`.
@@ -167,26 +167,24 @@ class QwenDecoder:
         self.pos = 0
         self.lib.qw_reset(self._handle)
 
-    def step(self, token: int, want_logits: bool = True):
-        """Feed one token; returns the next-token logits, or None."""
-        if not 0 <= token < self.vocab:
+    def prefill(self, ids) -> np.ndarray:
+        """Feed tokens, batched; returns the logits after the last one."""
+        ids = np.array(ids, np.int32).reshape(-1)
+        if not ids.size:
+            raise ValueError("the prompt must contain at least one token")
+        if ids.min() < 0 or ids.max() >= self.vocab:
             raise ValueError("token out of range")
-        if self.pos >= self.context:
+        if self.pos + ids.size > self.context:
             raise ValueError("context window is full")
-        out = np.empty(self.vocab, np.float32) if want_logits else None
-        self.lib.qw_step(self._handle, token,
-                         out.ctypes.data if want_logits else None)
-        self.pos += 1
+        out = np.empty(self.vocab, np.float32)
+        self.lib.qw_eval(self._handle, ids.ctypes.data, ids.size,
+                         out.ctypes.data)
+        self.pos += ids.size
         return out
 
-    def prefill(self, ids) -> np.ndarray:
-        """Feed a prompt; returns the logits after its last token."""
-        ids = list(ids)
-        if not ids:
-            raise ValueError("the prompt must contain at least one token")
-        for t in ids[:-1]:
-            self.step(t, want_logits=False)
-        return self.step(ids[-1])
+    def step(self, token: int) -> np.ndarray:
+        """Feed one token; returns the next-token logits."""
+        return self.prefill([token])
 
     def close(self):
         if self._handle:

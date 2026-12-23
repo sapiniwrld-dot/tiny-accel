@@ -135,7 +135,7 @@ Each layer is checked against the one below it:
 | int8 KV-cache decode vs full recompute (128 tokens) | max \|logit diff\| **0.00e+00**, top-1 agreement 100.00% |
 | Compiler schedule vs matmuls the golden model actually issues | `True` (decode and prefill; MAC count matches) |
 | Native C/NEON int8 decoder vs int8 golden model (random weights) | Same scheme, not bit-exact: rounding flips move logits by up to ~1.5% of the largest logit |
-| Test suite | **50 passed** (`uv run --group qwen-test pytest -q`; 46 without the Qwen reference tests) |
+| Test suite | **55 passed** (`uv run --group qwen-test pytest -q`; 46 without the Qwen reference tests) |
 
 The int8 model still writes plausible pseudo-Shakespeare (from `evaluate`):
 
@@ -320,8 +320,13 @@ downloaded, but does not use Ollama to run them.
 
 Generation speed on an 8 GB M2, 2026-12-23: **4.6 to 16.2 tok/s**, against
 19.1 to 20.8 tok/s for Ollama on the GPU. The decoder needs about 3 GB and the
-Mac was swapping, which probably explains the wide range. Prompts are read one
-token at a time (4.9 to 10.6 tok/s; Ollama reached 133), so long prompts are slow.
+Mac was swapping, which probably explains the wide range.
+
+Prompts are read in batches of up to 32 tokens, so each weight is fetched and
+expanded once per batch: **77 to 99 tok/s**, or 10.4 s for a 1,024-token prompt.
+That is about 6× faster than one token at a time in the same run (16.4 tok/s).
+Ollama reached 133 tok/s on a 25-token prompt. Batched and single-token results
+are bit-identical.
 
 ```bash
 ollama pull qwen3.5:4b

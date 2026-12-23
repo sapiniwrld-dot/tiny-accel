@@ -1,5 +1,9 @@
 /* Multi-threaded KV-cache decoder for Qwen3.5 text models (macOS, Arm NEON).
  *
+ * Up to MAX_BATCH consecutive tokens go through each layer together, so a
+ * prompt reads and expands every weight once per batch, not once per token.
+ * Results are identical for any batch size.
+ *
  * Weights are NVFP4: 4-bit E2M1 floats with one E4M3 scale per 16 inputs.
  * Twice an E2M1 value is always one of 0, 1, 2, 3, 4, 6, 8, 12 (and its
  * negative), so a table lookup turns weights into exact int8 and the matmul
@@ -20,6 +24,7 @@
 #include "neon_math.h"
 
 #define CONV 4 /* kernel size of the linear-attention convolution */
+#define MAX_BATCH 32
 #define FP4_GROUP 40 /* bytes per block and group: 32 weights + 8 scales */
 #define INT8_GROUP 72
 
@@ -59,6 +64,10 @@ static void *zalloc(size_t bytes) {
 }
 
 static void parallel(int n, void (^body)(int)) {
+    if (n == 1) {
+        body(0);
+        return;
+    }
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                    ^(size_t i) { body((int)i); });
 }
@@ -84,59 +93,98 @@ static void quantize(const float *x, int n, int8_t *q, float *scale) {
     }
 }
 
-static inline float32x4_t group_scales(const uint8_t *p, float xs) {
-    return vmulq_n_f32(vcvt_f32_f16(vld1_f16((const float16_t *)p)), xs);
-}
-
-/* y[0..3] for one block of 4 rows. */
-static void fp4_block(const uint8_t *w, const int8_t *q, const float *qs,
-                      int groups, float *y) {
+/* One block of 4 rows times nt tokens. Token t reads q + t * cols and
+ * qs + t * groups, and writes y[t * rows .. +3]. nt is a constant at every
+ * call, so the token loops unroll. */
+static inline __attribute__((always_inline)) void block_kernel(
+    const uint8_t *w, int is_int8, const int8_t *q, const float *qs,
+    int groups, int nt, float *y, int rows) {
     const int8x16_t tab = {0, 1, 2, 3, 4, 6, 8, 12,
                            0, -1, -2, -3, -4, -6, -8, -12};
     const uint8x16_t low = vdupq_n_u8(15);
-    float32x4_t acc = vdupq_n_f32(0);
-    for (int g = 0; g < groups; g++, w += FP4_GROUP, q += 16) {
-        uint8x16_t a = vld1q_u8(w), b = vld1q_u8(w + 16);
-        int8x16_t x = vld1q_s8(q);
-        int32x4_t s = vdupq_n_s32(0);
-        s = vdotq_laneq_s32(s, vqtbl1q_s8(tab, vandq_u8(a, low)), x, 0);
-        s = vdotq_laneq_s32(s, vqtbl1q_s8(tab, vshrq_n_u8(a, 4)), x, 1);
-        s = vdotq_laneq_s32(s, vqtbl1q_s8(tab, vandq_u8(b, low)), x, 2);
-        s = vdotq_laneq_s32(s, vqtbl1q_s8(tab, vshrq_n_u8(b, 4)), x, 3);
-        acc = vfmaq_f32(acc, vcvtq_f32_s32(s), group_scales(w + 32, qs[g]));
+    const size_t cols = (size_t)groups * 16;
+    float32x4_t acc[8];
+    for (int t = 0; t < nt; t++) acc[t] = vdupq_n_f32(0);
+    for (int g = 0; g < groups; g++, q += 16) {
+        int8x16_t v[4];
+        if (is_int8) {
+            for (int j = 0; j < 4; j++) v[j] = vld1q_s8((const int8_t *)w + 16 * j);
+            w += 64;
+        } else {
+            uint8x16_t a = vld1q_u8(w), b = vld1q_u8(w + 16);
+            v[0] = vqtbl1q_s8(tab, vandq_u8(a, low));
+            v[1] = vqtbl1q_s8(tab, vshrq_n_u8(a, 4));
+            v[2] = vqtbl1q_s8(tab, vandq_u8(b, low));
+            v[3] = vqtbl1q_s8(tab, vshrq_n_u8(b, 4));
+            w += 32;
+        }
+        float32x4_t ws = vcvt_f32_f16(vld1_f16((const float16_t *)w));
+        w += 8;
+        for (int t = 0; t < nt; t++) {
+            int8x16_t x = vld1q_s8(q + t * cols);
+            int32x4_t i = vdupq_n_s32(0);
+            i = vdotq_laneq_s32(i, v[0], x, 0);
+            i = vdotq_laneq_s32(i, v[1], x, 1);
+            i = vdotq_laneq_s32(i, v[2], x, 2);
+            i = vdotq_laneq_s32(i, v[3], x, 3);
+            acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(i),
+                               vmulq_n_f32(ws, qs[(size_t)t * groups + g]));
+        }
     }
-    vst1q_f32(y, vmulq_n_f32(acc, 0.5f)); /* undo the doubled weights */
+    for (int t = 0; t < nt; t++) /* undo the doubled fp4 weights */
+        vst1q_f32(y + (size_t)t * rows,
+                  is_int8 ? acc[t] : vmulq_n_f32(acc[t], 0.5f));
 }
 
-static void int8_block(const uint8_t *w, const int8_t *q, const float *qs,
-                       int groups, float *y) {
-    float32x4_t acc = vdupq_n_f32(0);
-    for (int g = 0; g < groups; g++, w += INT8_GROUP, q += 16) {
-        const int8_t *p = (const int8_t *)w;
-        int8x16_t x = vld1q_s8(q);
-        int32x4_t s = vdupq_n_s32(0);
-        s = vdotq_laneq_s32(s, vld1q_s8(p), x, 0);
-        s = vdotq_laneq_s32(s, vld1q_s8(p + 16), x, 1);
-        s = vdotq_laneq_s32(s, vld1q_s8(p + 32), x, 2);
-        s = vdotq_laneq_s32(s, vld1q_s8(p + 48), x, 3);
-        acc = vfmaq_f32(acc, vcvtq_f32_s32(s), group_scales(w + 64, qs[g]));
+#define BLOCK(NAME, IS_INT8, NT)                                            \
+    static void NAME(const uint8_t *w, const int8_t *q, const float *qs,    \
+                     int groups, float *y, int rows) {                      \
+        block_kernel(w, IS_INT8, q, qs, groups, NT, y, rows);               \
     }
-    vst1q_f32(y, acc);
+BLOCK(fp4_1, 0, 1) BLOCK(fp4_4, 0, 4) BLOCK(fp4_8, 0, 8)
+BLOCK(int8_1, 1, 1)
+
+/* y[t] = A x[t] for n tokens, stored one after another. */
+static void matmul(Model *m, const Mat *a, const float *x, int n, float *y) {
+    const int cols = a->cols, rows = a->rows, groups = cols / 16;
+    const int blocks = rows / 4;
+    const size_t bytes = (size_t)groups * FP4_GROUP;
+    const int per_task = 1 + 262144 / (cols * 4 * n); /* ~256k MACs each */
+    int8_t *q8 = m->q8;
+    float *qs = m->qs;
+    parallel(n, ^(int t) {
+        quantize(x + (size_t)t * cols, cols, q8 + (size_t)t * cols,
+                 qs + (size_t)t * groups);
+    });
+    parallel((blocks + per_task - 1) / per_task, ^(int task) {
+        int end = (task + 1) * per_task;
+        if (end > blocks) end = blocks;
+        for (int b = task * per_task; b < end; b++) {
+            const uint8_t *w = a->w + b * bytes;
+            for (int t = 0, nt; t < n; t += nt) {
+                nt = n - t >= 8 ? 8 : n - t >= 4 ? 4 : 1;
+                (nt == 8 ? fp4_8 : nt == 4 ? fp4_4 : fp4_1)(
+                    w, q8 + (size_t)t * cols, qs + (size_t)t * groups,
+                    groups, y + (size_t)t * rows + 4 * b, rows);
+            }
+        }
+    });
 }
 
-static void matvec(Model *m, const Mat *a, int is_int8, const float *x,
-                   float *y) {
+/* The int8 output head, for one token. */
+static void head_matvec(Model *m, const float *x, float *y) {
+    const Mat *a = &m->head;
     const int groups = a->cols / 16, blocks = a->rows / 4;
-    const size_t bytes = (size_t)groups * (is_int8 ? INT8_GROUP : FP4_GROUP);
-    const int per_task = 1 + 262144 / (a->cols * 4); /* ~256k MACs each */
+    const int per_task = 1 + 262144 / (a->cols * 4);
     int8_t *q8 = m->q8;
     float *qs = m->qs;
     quantize(x, a->cols, q8, qs);
-    parallel((blocks + per_task - 1) / per_task, ^(int t) {
-        int end = (t + 1) * per_task < blocks ? (t + 1) * per_task : blocks;
-        for (int b = t * per_task; b < end; b++)
-            (is_int8 ? int8_block : fp4_block)(a->w + b * bytes, q8, qs,
-                                               groups, y + 4 * b);
+    parallel((blocks + per_task - 1) / per_task, ^(int task) {
+        int end = (task + 1) * per_task;
+        if (end > blocks) end = blocks;
+        for (int b = task * per_task; b < end; b++)
+            int8_1(a->w + (size_t)b * groups * INT8_GROUP, q8, qs, groups,
+                   y + 4 * b, a->rows);
     });
 }
 
@@ -180,112 +228,147 @@ static void mul_sigmoid(float *y, const float *g, int n) {
 
 /* ---------------------------------------------------------- token mixers */
 
-static void rotate(const Model *m, float *x) {
+static void rotate(const Model *m, int pos, float *x) {
     const int h = m->RD / 2;
     for (int i = 0; i < h; i++) {
-        float ang = m->pos * powf(m->theta, -(float)i / h);
+        float ang = pos * powf(m->theta, -(float)i / h);
         float c = cosf(ang), s = sinf(ang), a = x[i], b = x[i + h];
         x[i] = a * c - b * s;
         x[i + h] = b * c + a * s;
     }
 }
 
-static void attention(Model *m, Layer *l, const float *x, float *y) {
-    const int D = m->D, H = m->H, T = m->T, len = m->pos + 1;
-    float *q = m->f1, *k = m->f2, *v = m->f3, *o = m->f2;
-    matvec(m, &l->k, 0, x, k);
-    matvec(m, &l->v, 0, x, v);
-    for (int h = 0; h < m->KV; h++) {
-        rms_norm(k + h * D, l->knorm, D, m->eps, k + h * D);
-        rotate(m, k + h * D);
-        size_t at = ((size_t)h * T + m->pos) * D;
-        for (int i = 0; i < D; i++) {
-            l->kc[at + i] = (float16_t)k[h * D + i];
-            l->vc[at + i] = (float16_t)v[h * D + i];
+/* One query head attending to the first len cached positions. */
+static void attend(const Model *m, const float16_t *kc, const float16_t *vc,
+                   const float *q, int len, float *att, float *o) {
+    const int D = m->D;
+    const float scale = 1.0f / sqrtf((float)D);
+    float mx = -INFINITY, sum = 0;
+    for (int t = 0; t < len; t++) {
+        const float16_t *kt = kc + (size_t)t * D;
+        float32x4_t a = vdupq_n_f32(0), b = a;
+        for (int i = 0; i < D; i += 8) {
+            float16x8_t kv = vld1q_f16(kt + i);
+            a = vfmaq_f32(a, vld1q_f32(q + i), vcvt_f32_f16(vget_low_f16(kv)));
+            b = vfmaq_f32(b, vld1q_f32(q + i + 4), vcvt_high_f32_f16(kv));
         }
+        att[t] = vaddvq_f32(vaddq_f32(a, b)) * scale;
+        mx = fmaxf(mx, att[t]);
     }
-    matvec(m, &l->q, 0, x, q); /* per head: query then output gate */
-    parallel(H, ^(int h) {
-        float *qh = q + 2 * h * D, *oh = o + h * D, *att = m->att + h * T;
-        const size_t base = (size_t)(h / (H / m->KV)) * T * D;
-        const float scale = 1.0f / sqrtf((float)D);
-        rms_norm(qh, l->qnorm, D, m->eps, qh);
-        rotate(m, qh);
-        float mx = -INFINITY, sum = 0;
-        for (int t = 0; t < len; t++) {
-            const float16_t *kt = l->kc + base + (size_t)t * D;
-            float32x4_t a = vdupq_n_f32(0), b = a;
-            for (int i = 0; i < D; i += 8) {
-                float16x8_t kv = vld1q_f16(kt + i);
-                a = vfmaq_f32(a, vld1q_f32(qh + i),
-                              vcvt_f32_f16(vget_low_f16(kv)));
-                b = vfmaq_f32(b, vld1q_f32(qh + i + 4),
-                              vcvt_high_f32_f16(kv));
-            }
-            att[t] = vaddvq_f32(vaddq_f32(a, b)) * scale;
-            mx = fmaxf(mx, att[t]);
-        }
-        for (int t = 0; t < len; t++) sum += att[t] = expf(att[t] - mx);
-        memset(oh, 0, sizeof(float) * D);
-        for (int t = 0; t < len; t++) {
-            const float16_t *vt = l->vc + base + (size_t)t * D;
-            float p = att[t] / sum;
-            for (int i = 0; i < D; i++) oh[i] += p * (float)vt[i];
-        }
-        mul_sigmoid(oh, qh + D, D);
-    });
-    matvec(m, &l->o, 0, o, y);
+    for (int t = 0; t < len; t++) sum += att[t] = expf(att[t] - mx);
+    memset(o, 0, sizeof(float) * D);
+    for (int t = 0; t < len; t++) {
+        const float16_t *vt = vc + (size_t)t * D;
+        float p = att[t] / sum;
+        for (int i = 0; i < D; i++) o[i] += p * (float)vt[i];
+    }
 }
 
-static void delta_net(Model *m, Layer *l, const float *x, float *y) {
-    const int D = m->GD, NK = m->GK * D, NV = m->GV * D, N = 2 * NK + NV;
-    const int rep = m->GV / m->GK, C = m->C;
-    float *u = m->f1, *z = m->f2, *o = m->f3;
-    matvec(m, &l->qkv, 0, x, u);
-    matvec(m, &l->z, 0, x, z);
-    /* Causal depthwise convolution + SiLU, in place. */
-    float *h0 = l->hist, *h1 = h0 + N, *h2 = h1 + N;
-    for (int i = 0; i < N; i++) {
-        const float *w = l->conv + CONV * i;
-        float in = u[i];
-        u[i] = w[0] * h0[i] + w[1] * h1[i] + w[2] * h2[i] + w[3] * in;
-        h0[i] = h1[i], h1[i] = h2[i], h2[i] = in;
-    }
-    for (int i = 0; i < N; i += 4) {
-        float32x4_t v = vld1q_f32(u + i);
-        vst1q_f32(u + i, vmulq_f32(v, sigmoid4(v)));
-    }
-    for (int h = 0; h < 2 * m->GK; h++) { /* unit-length queries and keys */
-        float *p = u + h * D, s = 1.0f / sqrtf(dot(p, p, D) + 1e-6f);
-        if (h < m->GK) s /= sqrtf((float)D);
-        for (int i = 0; i < D; i++) p[i] *= s;
-    }
-    parallel(m->GV, ^(int h) {
-        const float *q = u + (h / rep) * D, *k = q + NK;
-        const float *v = u + 2 * NK + h * D;
-        float *S = l->state + (size_t)h * D * D, *oh = o + h * D;
-        float beta = 1.0f / (1.0f + expf(-dot(l->b + h * C, x, C)));
-        float a = dot(l->a + h * C, x, C) + l->dt_bias[h];
-        float soft = a > 0 ? a + log1pf(expf(-a)) : log1pf(expf(a));
-        float decay = expf(-expf(l->a_log[h]) * soft);
-        float delta[D];
-        memset(delta, 0, sizeof delta);
-        for (int i = 0; i < D; i++)
-            for (int j = 0; j < D; j++) delta[j] += k[i] * S[i * D + j];
-        for (int j = 0; j < D; j++)
-            delta[j] = (v[j] - decay * delta[j]) * beta;
-        memset(oh, 0, sizeof(float) * D);
-        for (int i = 0; i < D; i++) {
-            float *Si = S + i * D;
-            for (int j = 0; j < D; j++) {
-                Si[j] = Si[j] * decay + k[i] * delta[j];
-                oh[j] += q[i] * Si[j];
+static void attention(Model *m, Layer *l, const float *x, int n, float *y) {
+    const int D = m->D, H = m->H, KV = m->KV, T = m->T;
+    float *q = m->f1, *k = m->f2, *v = m->f3, *o = m->f2;
+    matmul(m, &l->k, x, n, k);
+    matmul(m, &l->v, x, n, v);
+    parallel(KV, ^(int h) {
+        for (int t = 0; t < n; t++) {
+            size_t from = ((size_t)t * KV + h) * D;
+            size_t to = ((size_t)h * T + m->pos + t) * D;
+            rms_norm(k + from, l->knorm, D, m->eps, k + from);
+            rotate(m, m->pos + t, k + from);
+            for (int i = 0; i < D; i++) {
+                l->kc[to + i] = (float16_t)k[from + i];
+                l->vc[to + i] = (float16_t)v[from + i];
             }
         }
-        rms_norm(oh, l->gnorm, D, m->eps, oh);
-        mul_silu(oh, z + h * D, D);
     });
-    matvec(m, &l->out, 0, o, y);
+    matmul(m, &l->q, x, n, q); /* per head: query then output gate */
+    parallel(H, ^(int h) {
+        const size_t cache = (size_t)(h / (H / KV)) * T * D;
+        for (int t = 0; t < n; t++) {
+            float *qh = q + ((size_t)t * H + h) * 2 * D;
+            float *oh = o + ((size_t)t * H + h) * D;
+            rms_norm(qh, l->qnorm, D, m->eps, qh);
+            rotate(m, m->pos + t, qh);
+            /* Causal: later tokens of the batch are cached but not read. */
+            attend(m, l->kc + cache, l->vc + cache, qh, m->pos + t + 1,
+                   m->att + (size_t)h * T, oh);
+            mul_sigmoid(oh, qh + D, D);
+        }
+    });
+    matmul(m, &l->o, o, n, y);
+}
+
+/* Causal depthwise convolution + SiLU on channels [from, to), then keep the
+ * last CONV-1 inputs for the next call. */
+static void convolve(Layer *l, float *u, int n, int N, int from, int to) {
+    float *h0 = l->hist, *h1 = h0 + N, *h2 = h1 + N;
+    for (int t = 0; t < n; t++) {
+        float *ut = u + (size_t)t * N;
+        for (int i = from; i < to; i++) {
+            const float *w = l->conv + CONV * i;
+            float in = ut[i];
+            ut[i] = w[0] * h0[i] + w[1] * h1[i] + w[2] * h2[i] + w[3] * in;
+            h0[i] = h1[i], h1[i] = h2[i], h2[i] = in;
+        }
+        for (int i = from; i < to; i += 4) {
+            float32x4_t v = vld1q_f32(ut + i);
+            vst1q_f32(ut + i, vmulq_f32(v, sigmoid4(v)));
+        }
+    }
+}
+
+/* One token of one value head: update the state S, then read it with q. */
+static void delta_head(const Model *m, const Layer *l, int h, const float *x,
+                       const float *q, const float *k, const float *v,
+                       float *S, float *o) {
+    const int D = m->GD, C = m->C;
+    float beta = 1.0f / (1.0f + expf(-dot(l->b + h * C, x, C)));
+    float a = dot(l->a + h * C, x, C) + l->dt_bias[h];
+    float soft = a > 0 ? a + log1pf(expf(-a)) : log1pf(expf(a));
+    float decay = expf(-expf(l->a_log[h]) * soft);
+    float delta[D];
+    memset(delta, 0, sizeof delta);
+    for (int i = 0; i < D; i++)
+        for (int j = 0; j < D; j++) delta[j] += k[i] * S[i * D + j];
+    for (int j = 0; j < D; j++) delta[j] = (v[j] - decay * delta[j]) * beta;
+    memset(o, 0, sizeof(float) * D);
+    for (int i = 0; i < D; i++) {
+        float *Si = S + i * D;
+        for (int j = 0; j < D; j++) {
+            Si[j] = Si[j] * decay + k[i] * delta[j];
+            o[j] += q[i] * Si[j];
+        }
+    }
+}
+
+static void delta_net(Model *m, Layer *l, const float *x, int n, float *y) {
+    const int D = m->GD, GK = m->GK, GV = m->GV, C = m->C;
+    const int NK = GK * D, NV = GV * D, N = 2 * NK + NV, rep = GV / GK;
+    float *u = m->f1, *z = m->f2, *o = m->f3;
+    matmul(m, &l->qkv, x, n, u);
+    matmul(m, &l->z, x, n, z);
+    parallel(2 * GK + GV, ^(int h) {
+        convolve(l, u, n, N, h * D, (h + 1) * D);
+        if (h >= 2 * GK) return;
+        for (int t = 0; t < n; t++) { /* unit-length queries and keys */
+            float *p = u + (size_t)t * N + h * D;
+            float s = 1.0f / sqrtf(dot(p, p, D) + 1e-6f);
+            if (h < GK) s /= sqrtf((float)D);
+            for (int i = 0; i < D; i++) p[i] *= s;
+        }
+    });
+    parallel(GV, ^(int h) {
+        for (int t = 0; t < n; t++) {
+            const float *q = u + (size_t)t * N + (h / rep) * D;
+            float *oh = o + (size_t)t * NV + h * D;
+            delta_head(m, l, h, x + (size_t)t * C, q, q + NK,
+                       u + (size_t)t * N + 2 * NK + h * D,
+                       l->state + (size_t)h * D * D, oh);
+            rms_norm(oh, l->gnorm, D, m->eps, oh);
+            mul_silu(oh, z + (size_t)t * NV + h * D, D);
+        }
+    });
+    matmul(m, &l->out, o, n, y);
 }
 
 /* ------------------------------------------------------------ public API */
@@ -301,9 +384,11 @@ Model *qw_new(const int *d, float eps, float theta, const uint16_t *embed) {
     if (wide < qkv) wide = qkv;
     if (wide < 2 * m->H * m->D) wide = 2 * m->H * m->D;
     if (wide < m->C) wide = m->C;
-    m->x = zalloc(4 * m->C), m->h = zalloc(4 * m->C);
-    m->f1 = zalloc(4 * wide), m->f2 = zalloc(4 * wide);
-    m->f3 = zalloc(4 * wide), m->q8 = zalloc(wide), m->qs = zalloc(4 * wide);
+    const size_t b = MAX_BATCH;
+    m->x = zalloc(4 * b * m->C), m->h = zalloc(4 * b * m->C);
+    m->f1 = zalloc(4 * b * wide), m->f2 = zalloc(4 * b * wide);
+    m->f3 = zalloc(4 * b * wide);
+    m->q8 = zalloc(b * wide), m->qs = zalloc(4 * b * wide / 16);
     m->att = zalloc(sizeof(float) * m->H * m->T);
     return m;
 }
@@ -420,27 +505,45 @@ void qw_reset(Model *m) {
     }
 }
 
-/* Feed one token. logits (V floats) may be NULL to skip the output head. */
-void qw_step(Model *m, int token, float *logits) {
+/* Feed n <= MAX_BATCH consecutive tokens. logits (V floats, for the last
+ * token) may be NULL to skip the output head. */
+static void forward(Model *m, const int32_t *tokens, int n, float *logits) {
     const int C = m->C, F = m->F;
-    const uint16_t *e = m->embed + (size_t)token * C;
-    for (int i = 0; i < C; i++) m->x[i] = bf16(e[i]);
+    float *x = m->x, *h = m->h;
+    for (int t = 0; t < n; t++) {
+        const uint16_t *e = m->embed + (size_t)tokens[t] * C;
+        for (int i = 0; i < C; i++) x[(size_t)t * C + i] = bf16(e[i]);
+    }
     for (int i = 0; i < m->L; i++) {
         Layer *l = &m->layers[i];
-        rms_norm(m->x, l->norm1, C, m->eps, m->h);
-        (l->full ? attention : delta_net)(m, l, m->h, m->h);
-        for (int j = 0; j < C; j++) m->x[j] += m->h[j];
-        rms_norm(m->x, l->norm2, C, m->eps, m->h);
-        matvec(m, &l->gate, 0, m->h, m->f1);
-        matvec(m, &l->up, 0, m->h, m->f2);
-        mul_silu(m->f2, m->f1, F);
-        matvec(m, &l->down, 0, m->f2, m->h);
-        for (int j = 0; j < C; j++) m->x[j] += m->h[j];
+        for (int t = 0; t < n; t++)
+            rms_norm(x + (size_t)t * C, l->norm1, C, m->eps, h + (size_t)t * C);
+        (l->full ? attention : delta_net)(m, l, h, n, h);
+        for (int t = 0; t < n; t++) {
+            float *xt = x + (size_t)t * C, *ht = h + (size_t)t * C;
+            for (int j = 0; j < C; j++) xt[j] += ht[j];
+            rms_norm(xt, l->norm2, C, m->eps, ht);
+        }
+        matmul(m, &l->gate, h, n, m->f1);
+        matmul(m, &l->up, h, n, m->f2);
+        parallel(n, ^(int t) {
+            mul_silu(m->f2 + (size_t)t * F, m->f1 + (size_t)t * F, F);
+        });
+        matmul(m, &l->down, m->f2, n, h);
+        for (int j = 0; j < n * C; j++) x[j] += h[j];
     }
-    m->pos++;
+    m->pos += n;
     if (!logits) return;
-    rms_norm(m->x, m->norm, C, m->eps, m->h);
-    matvec(m, &m->head, 1, m->h, logits);
+    rms_norm(x + (size_t)(n - 1) * C, m->norm, C, m->eps, h);
+    head_matvec(m, h, logits);
+}
+
+/* Feed n consecutive tokens; logits as for forward(). */
+void qw_eval(Model *m, const int32_t *tokens, int n, float *logits) {
+    for (int t = 0, b; t < n; t += b) {
+        b = n - t < MAX_BATCH ? n - t : MAX_BATCH;
+        forward(m, tokens + t, b, t + b == n ? logits : NULL);
+    }
 }
 
 void qw_free(Model *m) {

@@ -164,6 +164,22 @@ def test_reset_gives_identical_logits(pair):
     np.testing.assert_array_equal(dec.prefill(IDS[:20]), a)
 
 
+@pytest.mark.parametrize("n", [2, 5, 13, 32, 48])
+def test_batched_prompt_is_bit_identical_to_single_steps(pair, n):
+    _, dec = pair
+    dec.reset()
+    for t in IDS[:n]:
+        single = dec.step(int(t))
+    after_single = dec.step(7)
+    dec.reset()
+    np.testing.assert_array_equal(dec.prefill(IDS[:n]), single)
+    # The caches must match too, and a prompt may arrive in several parts.
+    np.testing.assert_array_equal(dec.step(7), after_single)
+    dec.reset()
+    dec.prefill(IDS[: n // 2])
+    np.testing.assert_array_equal(dec.prefill(IDS[n // 2 : n]), single)
+
+
 def test_bad_inputs_are_rejected(pair):
     _, dec = pair
     dec.reset()
