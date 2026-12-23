@@ -8,7 +8,7 @@ A cycle-level systolic-array simulator, a compiler, and a cost model of a small
 chip run the same model. The modeled chip has a 32×32 systolic array, a
 1,024-lane GEMV engine, a 64-lane vector unit and 8 MiB of on-chip SRAM. The
 modeled chip's latency is compared with batch-1 decode measured on an Apple M2
-and with lower-bound H100 latency estimates built from published launch and
+(PyTorch, and an optimized C/NEON int8 decoder) and with lower-bound H100 latency estimates built from published launch and
 sync overheads. On this deliberately narrow workload the model puts the chip at
 **~2.7 µs/token**. See the caveats directly below before reading the numbers.
 
@@ -17,6 +17,7 @@ sync overheads. On this deliberately narrow workload the model puts the chip at
 | System | Kind | µs/token | tokens/s | Modeled chip is |
 |---|---|---:|---:|---:|
 | tiny-accel chip (this project) | **MODELED** | 2.7 | 372,439 | 1.0× |
+| M2 CPU, C/NEON int8, 1 thread | **MEASURED** | 16.6 | 60,235 | 6.2× faster |
 | H100, fused megakernel, 21 stages (launch/sync only) | **ESTIMATE** | 42.0 | 23,810 | 15.6× faster |
 | H100, 54 kernels, CUDA Graphs (launch only) | **ESTIMATE** | 70.2 | 14,245 | 26.1× faster |
 | M2 CPU, PyTorch eager, fp32 | **MEASURED** | 325.9 | 3,068 | 121.4× faster |
@@ -49,7 +50,10 @@ silicon.
 >   The speedup comes from never leaving on-chip memory and never paying a
 >   kernel launch. **It does not generalize** to large models that need off-chip
 >   memory, or to large batches, where GPUs are built to excel.
-> - The only measured hardware here is an M2 MacBook Air running PyTorch eager.
+> - **Most of the gap to PyTorch is software overhead.** The same M2 CPU runs
+>   this model about 20× faster in hand-written C/NEON int8 than in PyTorch
+>   eager. Against that baseline the modeled chip is ~6× faster, not 121×.
+> - The only measured hardware here is an M2 MacBook Air.
 
 ---
 
@@ -129,7 +133,8 @@ Each layer is checked against the one below it:
 | Simulator "cycle" mode vs closed-form "fast" mode | Identical results and cycle counts |
 | int8 KV-cache decode vs full recompute (128 tokens) | max \|logit diff\| **0.00e+00**, top-1 agreement 100.00% |
 | Compiler schedule vs matmuls the golden model actually issues | `True` (decode and prefill; MAC count matches) |
-| Test suite | **41 passed** (`uv run pytest -q`) |
+| Native C/NEON int8 decoder vs int8 golden model (random weights) | Same scheme, not bit-exact: rounding flips move logits by up to ~1.5% of the largest logit |
+| Test suite | **45 passed** (`uv run pytest -q`) |
 
 The int8 model still writes plausible pseudo-Shakespeare (from `evaluate`):
 
@@ -169,6 +174,7 @@ stated otherwise.
 | System | Kind | µs/tok | tok/s | Modeled chip is |
 |---|---|---:|---:|---:|
 | modeled chip (this project) | MODELED | 2.7 | 372,439 | 1.0× |
+| M2 CPU, C/NEON int8, 1 thread | MEASURED | 16.6 | 60,235 | 6.2× |
 | M2 CPU, PyTorch eager | MEASURED | 325.9 | 3,068 | 121.4× |
 | M2 GPU (MPS), PyTorch eager | MEASURED | 663.6 | 1,507 | 247.1× |
 | H100, 54 kernels, no graphs (launch only) | ESTIMATE | 113.4 | 8,818 | 42.2× |
@@ -185,7 +191,13 @@ stated otherwise.
   Graphs) or an "optimistic 5 µs" stall. The megakernel row assumes 21
   dependent stages at ~2 µs each (2 loads + 2 stores at ~500 ns; that
   per-access figure was published for B200).
-- M2: an M2 MacBook Air with PyTorch 2.15, batch 1, 128 tokens, KV cache;
+- M2 native: `cpu_decoder.c`, a single-thread int8 KV-cache decoder using Arm
+  SDOT, with the golden model's quantization scheme. Median of 5 runs, each the
+  median of 2,000 decodes of 128 tokens, on battery power. The checkpoint was
+  not available, so it ran with random weights of the same shapes; the decoder
+  does the same work for any weights. It is optimized but not proven optimal:
+  Apple's matrix coprocessor and multiple threads were not tried.
+- M2 PyTorch: an M2 MacBook Air with PyTorch 2.15, batch 1, 128 tokens, KV cache;
   CPU is the median of 3 runs, MPS the median of 10. MPS fp16 gave 1,514 tok/s (660.4 µs), essentially
   the same as fp32: at this size, launch overhead dominates, not arithmetic.
 
@@ -221,19 +233,21 @@ that include SRAM and I/O, so they overstate it.
 
 The base model charges zero cycles per op for control. Real hardware won't be
 that clean, so here is a fixed per-op penalty compared against the *fastest*
-H100 estimate (megakernel, 42.0 µs):
+H100 estimate (megakernel, 42.0 µs) and the measured native M2 CPU decoder
+(16.6 µs):
 
-| Overhead | µs/token | tok/s | Fastest H100 estimate is still |
-|---|---:|---:|---:|
-| +0 cycles/op | 2.69 | 372,439 | 15.6× slower |
-| +10 | 3.89 | 256,739 | 10.8× slower |
-| +25 | 5.71 | 175,131 | 7.4× slower |
-| +50 | 8.73 | 114,482 | 4.8× slower |
-| +100 | 14.79 | 67,636 | **2.8× slower** |
+| Overhead | µs/token | tok/s | Fastest H100 estimate is | Native M2 CPU is |
+|---|---:|---:|---:|---:|
+| +0 cycles/op | 2.69 | 372,439 | 15.6× slower | 6.2× slower |
+| +10 | 3.89 | 256,739 | 10.8× slower | 4.3× slower |
+| +25 | 5.71 | 175,131 | 7.4× slower | 2.9× slower |
+| +50 | 8.73 | 114,482 | 4.8× slower | 1.9× slower |
+| +100 | 14.79 | 67,636 | **2.8× slower** | **1.1× slower** |
 
-Even at +100 cycles per op, the modeled advantage on this workload stays above
-2×. Remember that the H100 rows are themselves lower bounds that exclude kernel
-run time.
+At +100 cycles per op the chip still beats the fastest H100 estimate by more than
+2×, but it only about ties one M2 CPU core. Low control overhead is therefore
+essential to the design. Remember that the H100 rows are themselves lower bounds
+that exclude kernel run time.
 
 ### Design sweep: what to spend area on
 
@@ -305,6 +319,8 @@ uv run python -m tiny_accel.chip_report
 uv run python -m tiny_accel.measure_gpu --device mps
 uv run python -m tiny_accel.measure_gpu --device cpu
 #    optional: --dtype float16
+#    Optimized C/NEON int8 decoder (Arm only, needs a C compiler)
+uv run python -m tiny_accel.cpu_baseline
 
 # 8. Modeled vs measured vs estimated comparison, energy, area, sweeps
 uv run python -m tiny_accel.compare

@@ -60,3 +60,6 @@ ISCA 2021, Table 2 (memory is pJ per 64-bit access):
 - M2 MacBook Air, PyTorch 2.15, batch 1, 128 tokens, KV cache
   (`python -m tiny_accel.measure_gpu`), 2026-12-15:
   CPU fp32 3,068 tok/s; MPS fp32 1,507 tok/s; MPS fp16 1,514 tok/s.
+- Same machine and workload, C/NEON int8, 1 thread, random weights
+  (`python -m tiny_accel.cpu_baseline`), 2026-12-23: 60,235 tok/s
+  (median of 5 runs; range 59,505-61,294).

@@ -20,6 +20,9 @@ from .model import GPTConfig
 # `python -m tiny_accel.measure_gpu` (batch 1, 128 tokens, KV cache).
 M2_CPU_TPS = 3068
 M2_GPU_TPS = 1507
+# MEASURED on the same machine, 2026-12-23, with
+# `python -m tiny_accel.cpu_baseline` (same workload, C/NEON int8, 1 thread).
+M2_NATIVE_TPS = 60235
 
 # Published H100 figures used for ESTIMATES.
 H100_LAUNCH_US = 2.1        # per kernel, CUDA stream (Hazy Research 2025)
@@ -87,6 +90,7 @@ def main(argv=None):
     nk, ns = kernels_per_token(L), stages_per_token(L)
     rows = [
         ("modeled chip (this project)", "MODELED", s_tok * 1e6),
+        ("M2 CPU, C/NEON int8, 1 thread", "MEASURED", 1e6 / M2_NATIVE_TPS),
         ("M2 CPU, PyTorch eager", "MEASURED", 1e6 / M2_CPU_TPS),
         ("M2 GPU (MPS), PyTorch eager", "MEASURED", 1e6 / M2_GPU_TPS),
         (f"H100, {nk} kernels, no graphs (launch only)", "ESTIMATE",
@@ -119,8 +123,9 @@ def main(argv=None):
     for ovh in (0, 10, 25, 50, 100):
         s, _ = decode_stats(cfg, replace(chip, op_overhead_cycles=ovh))
         print(f"  +{ovh:3d} cycles/op -> {s * 1e6:6.2f} us/token "
-              f"({1 / s:9,.0f} tok/s); fastest H100 estimate still "
-              f"{best_h100 / s:5.1f}x slower")
+              f"({1 / s:9,.0f} tok/s); fastest H100 estimate "
+              f"{best_h100 / s:5.1f}x slower, native M2 CPU "
+              f"{1 / M2_NATIVE_TPS / s:4.1f}x slower")
 
     print("\n== design sweep: decode (modeled) ==")
     print(f"  {'gemv':>5s} {'vector':>6s} {'tok/s':>9s} {'uJ/tok':>7s} "
