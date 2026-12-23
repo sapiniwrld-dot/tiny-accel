@@ -135,7 +135,7 @@ Each layer is checked against the one below it:
 | int8 KV-cache decode vs full recompute (128 tokens) | max \|logit diff\| **0.00e+00**, top-1 agreement 100.00% |
 | Compiler schedule vs matmuls the golden model actually issues | `True` (decode and prefill; MAC count matches) |
 | Native C/NEON int8 decoder vs int8 golden model (random weights) | Same scheme, not bit-exact: rounding flips move logits by up to ~1.5% of the largest logit |
-| Test suite | **46 passed** (`uv run pytest -q`) |
+| Test suite | **50 passed** (`uv run --group qwen-test pytest -q`; 46 without the Qwen reference tests) |
 
 The int8 model still writes plausible pseudo-Shakespeare (from `evaluate`):
 
@@ -299,6 +299,37 @@ compiler never chooses it. It becomes the fastest choice only when SRAM
 bandwidth is scarce. For this model it is an energy option for prefill, not a
 latency win. It also stays in the design as the datapath whose bit-exactness
 was verified cycle by cycle.
+
+---
+
+## Running a real model: Qwen3.5 4B on the C decoder
+
+`qwen_decoder.c` runs the text part of Qwen3.5 4B on the Mac's CPU with the
+same idea as the tiny GPT decoder: int8 matmuls on Arm SDOT. This is real
+execution, not the modeled chip. It reads the weights that Ollama has already
+downloaded, but does not use Ollama to run them.
+
+- **Weights:** 4-bit NVFP4. Every value doubled is a small integer, so the
+  weights expand to int8 without loss. The output head is rounded to int8.
+- **Activations:** int8, one scale per 16 values. **KV cache:** fp16.
+- **Checked against Hugging Face:** on tiny random models the logits match the
+  reference implementation to float precision once the same rounding is applied
+  to the reference (`tests/test_qwen.py`).
+- **Checked against Ollama:** on two prompts it picked Ollama's next token
+  116 times out of 120; the other 4 were its second choice.
+
+Generation speed on an 8 GB M2, 2026-12-23: **4.6 to 16.2 tok/s**, against
+19.1 to 20.8 tok/s for Ollama on the GPU. The decoder needs about 3 GB and the
+Mac was swapping, which probably explains the wide range. Prompts are read one
+token at a time (4.9 to 10.6 tok/s; Ollama reached 133), so long prompts are slow.
+
+```bash
+ollama pull qwen3.5:4b
+uv run --group qwen python -m tiny_accel.qwen "What is a systolic array?"
+uv run --group qwen-test pytest -q tests/test_qwen.py
+```
+
+Text only, greedy decoding, macOS on Apple Silicon only.
 
 ---
 

@@ -12,11 +12,8 @@ Needs a C compiler and an Arm CPU with the dot-product extension.
 
 import argparse
 import ctypes
-import os
 import platform
 import statistics
-import subprocess
-import tempfile
 import time
 from dataclasses import asdict
 from functools import cache
@@ -26,9 +23,9 @@ import numpy as np
 
 from .golden import Int8Ops, load_checkpoint, params_from_state_dict
 from .model import GPT, GPTConfig
+from .native import compile_library
 
 SOURCE = Path(__file__).with_name("cpu_decoder.c")
-CFLAGS = ["-O3", "-mcpu=native", "-std=c11", "-Wall", "-shared", "-fPIC"]
 
 
 def _floats(a):
@@ -38,20 +35,7 @@ def _floats(a):
 
 @cache
 def load_library() -> ctypes.CDLL:
-    """Compile cpu_decoder.c and load it. Raises RuntimeError if it can't."""
-    if platform.machine() not in ("arm64", "aarch64"):
-        raise RuntimeError("the native CPU baseline needs an Arm CPU")
-    with tempfile.TemporaryDirectory() as tmp:
-        lib_path = Path(tmp) / "cpu_decoder.so"
-        cmd = [os.environ.get("CC", "cc"), *CFLAGS, str(SOURCE), "-o",
-               str(lib_path), "-lm"]
-        try:
-            subprocess.run(cmd, check=True, capture_output=True, text=True)
-        except FileNotFoundError as e:
-            raise RuntimeError(f"no C compiler found: {cmd[0]}") from e
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"compile failed:\n{e.stderr}") from e
-        lib = ctypes.CDLL(str(lib_path))
+    lib = compile_library(SOURCE)
     i, p = ctypes.c_int, ctypes.c_void_p
     f = ctypes.POINTER(ctypes.c_float)
     lib.ta_new.argtypes, lib.ta_new.restype = [i] * 5 + [f] * 4, p
