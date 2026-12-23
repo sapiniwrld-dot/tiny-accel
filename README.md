@@ -319,8 +319,14 @@ downloaded, but does not use Ollama to run them.
   116 times out of 120; the other 4 were its second choice.
 
 Generation speed on an 8 GB M2, 2026-12-23: **4.6 to 16.2 tok/s**, against
-19.1 to 20.8 tok/s for Ollama on the GPU. The decoder needs about 3 GB and the
-Mac was swapping, which probably explains the wide range.
+19.1 to 20.8 tok/s for Ollama on the GPU. The Mac was swapping, which probably
+explains the wide range.
+
+The 4-bit weights are used in place from the memory-mapped model files, so the
+decoder's private memory is **0.95 GB** (it was 3.08 GB with a repacked copy),
+and logits are bit-identical to that version. The other ~2 GB is file cache,
+which macOS can drop without swapping but must reread from disk when needed. In
+paired runs, generation went from 3.5 and 15.6 tok/s to 14.7 and 14.2 tok/s.
 
 Prompts are read in batches of up to 32 tokens, so each weight is fetched and
 expanded once per batch: **77 to 99 tok/s**, or 10.4 s for a 1,024-token prompt.
@@ -350,8 +356,8 @@ It serves `/v1/models` and `/v1/chat/completions`, plain or streaming, with
 temperature, top_p, presence_penalty, max_tokens, stop and seed. Tools, images
 and thinking are refused with a clear error. Requests run one at a time. There
 is no password, so it only listens on this machine unless `--host` is given.
-On an 8 GB Mac the first request after loading can be slow (30 s in one run,
-against 3.6 s for the next).
+The first answer after loading is slower, because the weights are still being
+read from disk: 5.6 s against 2.1 s for the same question again.
 
 ---
 

@@ -10,9 +10,9 @@
  * runs on SDOT. Activations are quantized to int8 with one scale per 16
  * values. The output head uses int8 weights with one scale per 16 inputs.
  *
- * Packed layout: 4 output rows per block. For every group of 16 inputs a
- * block holds the weights (4 rows x 4 inputs per vector) and then 4 fp16
- * scales.
+ * The NVFP4 matrices are used in place, straight from the caller's (memory
+ * mapped) model files, so they cost no private memory: the system can drop and
+ * reload those pages without swapping. Only the output head is a copy.
  */
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
@@ -25,12 +25,13 @@
 
 #define CONV 4 /* kernel size of the linear-attention convolution */
 #define MAX_BATCH 32
-#define FP4_GROUP 40 /* bytes per block and group: 32 weights + 8 scales */
+/* Unpacked int8 weights: blocks of 4 output rows. For every group of 16
+ * inputs a block holds 4 rows x 4 inputs per vector, then 4 fp16 scales. */
 #define INT8_GROUP 72
 
 typedef struct {
     int rows, cols;
-    uint8_t *w;
+    const uint8_t *codes, *scales; /* NVFP4, row-major, borrowed */
 } Mat;
 
 typedef struct {
@@ -48,7 +49,7 @@ typedef struct {
     int T, pos;
     float eps, theta;
     const uint16_t *embed; /* bf16, borrowed from the caller */
-    Mat head;
+    uint8_t *head; /* tied embedding, unpacked int8 */
     float *norm;
     Layer *layers;
     float *x, *h, *f1, *f2, *f3, *att;
@@ -93,62 +94,107 @@ static void quantize(const float *x, int n, int8_t *q, float *scale) {
     }
 }
 
-/* One block of 4 rows times nt tokens. Token t reads q + t * cols and
- * qs + t * groups, and writes y[t * rows .. +3]. nt is a constant at every
- * call, so the token loops unroll. */
-static inline __attribute__((always_inline)) void block_kernel(
-    const uint8_t *w, int is_int8, const int8_t *q, const float *qs,
-    int groups, int nt, float *y, int rows) {
+/* 16 inputs of 4 consecutive rows: doubled weights as int8, one row each. */
+static inline void fp4_rows(const uint8_t *c, size_t row_bytes,
+                            int8x16_t v[4]) {
     const int8x16_t tab = {0, 1, 2, 3, 4, 6, 8, 12,
                            0, -1, -2, -3, -4, -6, -8, -12};
     const uint8x16_t low = vdupq_n_u8(15);
+    for (int i = 0; i < 4; i += 2, c += 2 * row_bytes) {
+        uint8x16_t a = vcombine_u8(vld1_u8(c), vld1_u8(c + row_bytes));
+        uint8x16_t lo = vandq_u8(a, low), hi = vshrq_n_u8(a, 4);
+        v[i] = vqtbl1q_s8(tab, vzip1q_u8(lo, hi));
+        v[i + 1] = vqtbl1q_s8(tab, vzip2q_u8(lo, hi));
+    }
+}
+
+/* E4M3 scales of 4 consecutive rows, halved to undo the doubled weights. */
+static inline float32x4_t fp4_scales(const uint8_t *s, size_t groups) {
+    int32x4_t u = {(int8_t)s[0], (int8_t)s[groups], (int8_t)s[2 * groups],
+                   (int8_t)s[3 * groups]};
+    /* Line the fields up with fp32, then fix the exponent bias. */
+    u = vandq_s32(vshlq_n_s32(u, 20), vdupq_n_s32((int)0x87F00000));
+    return vmulq_n_f32(vreinterpretq_f32_s32(u), 0x1p119f);
+}
+
+/* y[0..3] for 4 rows and one token. */
+static void fp4_single(const uint8_t *codes, const uint8_t *scales,
+                       const int8_t *q, const float *qs, int groups,
+                       float *y) {
+    const int32x4_t zero = vdupq_n_s32(0);
+    float32x4_t acc = vdupq_n_f32(0);
+    for (int g = 0; g < groups; g++) {
+        int8x16_t v[4], x = vld1q_s8(q + 16 * g);
+        fp4_rows(codes + 8 * g, (size_t)groups * 8, v);
+        int32x4_t i = vpaddq_s32(
+            vpaddq_s32(vdotq_s32(zero, v[0], x), vdotq_s32(zero, v[1], x)),
+            vpaddq_s32(vdotq_s32(zero, v[2], x), vdotq_s32(zero, v[3], x)));
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(i),
+                        vmulq_n_f32(fp4_scales(scales + g, groups), qs[g]));
+    }
+    vst1q_f32(y, acc);
+}
+
+/* Unpack 4 rows once, for use with many tokens. */
+static void fp4_unpack(const uint8_t *codes, const uint8_t *scales,
+                       int groups, uint8_t *out) {
+    for (int g = 0; g < groups; g++, out += INT8_GROUP) {
+        int8x16_t v[4];
+        fp4_rows(codes + 8 * g, (size_t)groups * 8, v);
+        int32x4x2_t a = vzipq_s32(vreinterpretq_s32_s8(v[0]),
+                                  vreinterpretq_s32_s8(v[2]));
+        int32x4x2_t b = vzipq_s32(vreinterpretq_s32_s8(v[1]),
+                                  vreinterpretq_s32_s8(v[3]));
+        int32x4x2_t lo = vzipq_s32(a.val[0], b.val[0]);
+        int32x4x2_t hi = vzipq_s32(a.val[1], b.val[1]);
+        vst1q_s32((int32_t *)out, lo.val[0]);
+        vst1q_s32((int32_t *)(out + 16), lo.val[1]);
+        vst1q_s32((int32_t *)(out + 32), hi.val[0]);
+        vst1q_s32((int32_t *)(out + 48), hi.val[1]);
+        vst1_f16((float16_t *)(out + 64),
+                 vcvt_f16_f32(fp4_scales(scales + g, groups)));
+    }
+}
+
+/* One unpacked block times nt tokens. Token t reads q + t * cols and
+ * qs + t * groups, and writes y[t * rows .. +3]. nt is a constant at every
+ * call, so the token loops unroll. */
+static inline __attribute__((always_inline)) void int8_kernel(
+    const uint8_t *w, const int8_t *q, const float *qs, int groups, int nt,
+    float *y, int rows) {
     const size_t cols = (size_t)groups * 16;
     float32x4_t acc[8];
     for (int t = 0; t < nt; t++) acc[t] = vdupq_n_f32(0);
-    for (int g = 0; g < groups; g++, q += 16) {
-        int8x16_t v[4];
-        if (is_int8) {
-            for (int j = 0; j < 4; j++) v[j] = vld1q_s8((const int8_t *)w + 16 * j);
-            w += 64;
-        } else {
-            uint8x16_t a = vld1q_u8(w), b = vld1q_u8(w + 16);
-            v[0] = vqtbl1q_s8(tab, vandq_u8(a, low));
-            v[1] = vqtbl1q_s8(tab, vshrq_n_u8(a, 4));
-            v[2] = vqtbl1q_s8(tab, vandq_u8(b, low));
-            v[3] = vqtbl1q_s8(tab, vshrq_n_u8(b, 4));
-            w += 32;
-        }
-        float32x4_t ws = vcvt_f32_f16(vld1_f16((const float16_t *)w));
-        w += 8;
+    for (int g = 0; g < groups; g++, q += 16, w += INT8_GROUP) {
+        const int8_t *p = (const int8_t *)w;
+        int8x16_t v0 = vld1q_s8(p), v1 = vld1q_s8(p + 16);
+        int8x16_t v2 = vld1q_s8(p + 32), v3 = vld1q_s8(p + 48);
+        float32x4_t ws = vcvt_f32_f16(vld1_f16((const float16_t *)(w + 64)));
         for (int t = 0; t < nt; t++) {
             int8x16_t x = vld1q_s8(q + t * cols);
             int32x4_t i = vdupq_n_s32(0);
-            i = vdotq_laneq_s32(i, v[0], x, 0);
-            i = vdotq_laneq_s32(i, v[1], x, 1);
-            i = vdotq_laneq_s32(i, v[2], x, 2);
-            i = vdotq_laneq_s32(i, v[3], x, 3);
+            i = vdotq_laneq_s32(i, v0, x, 0);
+            i = vdotq_laneq_s32(i, v1, x, 1);
+            i = vdotq_laneq_s32(i, v2, x, 2);
+            i = vdotq_laneq_s32(i, v3, x, 3);
             acc[t] = vfmaq_f32(acc[t], vcvtq_f32_s32(i),
                                vmulq_n_f32(ws, qs[(size_t)t * groups + g]));
         }
     }
-    for (int t = 0; t < nt; t++) /* undo the doubled fp4 weights */
-        vst1q_f32(y + (size_t)t * rows,
-                  is_int8 ? acc[t] : vmulq_n_f32(acc[t], 0.5f));
+    for (int t = 0; t < nt; t++) vst1q_f32(y + (size_t)t * rows, acc[t]);
 }
 
-#define BLOCK(NAME, IS_INT8, NT)                                            \
-    static void NAME(const uint8_t *w, const int8_t *q, const float *qs,    \
-                     int groups, float *y, int rows) {                      \
-        block_kernel(w, IS_INT8, q, qs, groups, NT, y, rows);               \
+#define INT8_BLOCK(NT)                                                      \
+    static void int8_##NT(const uint8_t *w, const int8_t *q,                \
+                          const float *qs, int groups, float *y, int rows) {\
+        int8_kernel(w, q, qs, groups, NT, y, rows);                         \
     }
-BLOCK(fp4_1, 0, 1) BLOCK(fp4_4, 0, 4) BLOCK(fp4_8, 0, 8)
-BLOCK(int8_1, 1, 1)
+INT8_BLOCK(1) INT8_BLOCK(4) INT8_BLOCK(8)
 
 /* y[t] = A x[t] for n tokens, stored one after another. */
 static void matmul(Model *m, const Mat *a, const float *x, int n, float *y) {
     const int cols = a->cols, rows = a->rows, groups = cols / 16;
     const int blocks = rows / 4;
-    const size_t bytes = (size_t)groups * FP4_GROUP;
     const int per_task = 1 + 262144 / (cols * 4 * n); /* ~256k MACs each */
     int8_t *q8 = m->q8;
     float *qs = m->qs;
@@ -157,13 +203,20 @@ static void matmul(Model *m, const Mat *a, const float *x, int n, float *y) {
                  qs + (size_t)t * groups);
     });
     parallel((blocks + per_task - 1) / per_task, ^(int task) {
+        uint8_t w[n > 1 ? groups * INT8_GROUP : 1];
         int end = (task + 1) * per_task;
         if (end > blocks) end = blocks;
         for (int b = task * per_task; b < end; b++) {
-            const uint8_t *w = a->w + b * bytes;
+            const uint8_t *codes = a->codes + (size_t)b * 4 * groups * 8;
+            const uint8_t *scales = a->scales + (size_t)b * 4 * groups;
+            if (n == 1) {
+                fp4_single(codes, scales, q8, qs, groups, y + 4 * b);
+                continue;
+            }
+            fp4_unpack(codes, scales, groups, w);
             for (int t = 0, nt; t < n; t += nt) {
                 nt = n - t >= 8 ? 8 : n - t >= 4 ? 4 : 1;
-                (nt == 8 ? fp4_8 : nt == 4 ? fp4_4 : fp4_1)(
+                (nt == 8 ? int8_8 : nt == 4 ? int8_4 : int8_1)(
                     w, q8 + (size_t)t * cols, qs + (size_t)t * groups,
                     groups, y + (size_t)t * rows + 4 * b, rows);
             }
@@ -173,18 +226,17 @@ static void matmul(Model *m, const Mat *a, const float *x, int n, float *y) {
 
 /* The int8 output head, for one token. */
 static void head_matvec(Model *m, const float *x, float *y) {
-    const Mat *a = &m->head;
-    const int groups = a->cols / 16, blocks = a->rows / 4;
-    const int per_task = 1 + 262144 / (a->cols * 4);
+    const int groups = m->C / 16, blocks = m->V / 4;
+    const int per_task = 1 + 262144 / (m->C * 4);
     int8_t *q8 = m->q8;
     float *qs = m->qs;
-    quantize(x, a->cols, q8, qs);
+    quantize(x, m->C, q8, qs);
     parallel((blocks + per_task - 1) / per_task, ^(int task) {
         int end = (task + 1) * per_task;
         if (end > blocks) end = blocks;
         for (int b = task * per_task; b < end; b++)
-            int8_1(a->w + (size_t)b * groups * INT8_GROUP, q8, qs, groups,
-                   y + 4 * b, a->rows);
+            int8_1(m->head + (size_t)b * groups * INT8_GROUP, q8, qs, groups,
+                   y + 4 * b, m->V);
     });
 }
 
@@ -415,36 +467,11 @@ static Mat *mat_slot(Layer *l, int which) {
     return s[which];
 }
 
-static float fp8(uint8_t u) { /* E4M3 */
-    int e = (u >> 3) & 15, f = u & 7;
-    float v = e ? ldexpf(1 + f / 8.0f, e - 7) : ldexpf(f / 8.0f, -6);
-    return u & 128 ? -v : v;
-}
-
-/* codes: rows x cols/2 bytes, low nibble first; scales: rows x cols/16. */
+/* codes: rows x cols/2 bytes, low nibble first; scales: rows x cols/16.
+ * Both are used in place and must outlive the model. */
 void qw_set_fp4(Model *m, int layer, int which, int rows, int cols,
                 const uint8_t *codes, const uint8_t *scales) {
-    Mat *a = mat_slot(&m->layers[layer], which);
-    const int groups = cols / 16;
-    a->rows = rows, a->cols = cols;
-    a->w = zalloc((size_t)rows / 4 * groups * FP4_GROUP);
-    parallel(rows / 4, ^(int b) {
-        uint8_t *p = a->w + (size_t)b * groups * FP4_GROUP;
-        for (int g = 0; g < groups; g++, p += FP4_GROUP) {
-            float16_t s[4];
-            for (int r = 0; r < 4; r++) {
-                size_t row = (size_t)4 * b + r;
-                const uint8_t *c = codes + row * cols / 2 + g * 8;
-                s[r] = (float16_t)fp8(scales[row * groups + g]);
-                for (int i = 0; i < 16; i++) {
-                    uint8_t nib = i & 1 ? c[i / 2] >> 4 : c[i / 2] & 15;
-                    /* inputs 0-3, 8-11: low nibbles; 4-7, 12-15: high */
-                    p[i / 8 * 16 + r * 4 + i % 4] |= nib << (i & 4);
-                }
-            }
-            memcpy(p + 32, s, sizeof s);
-        }
-    });
+    *mat_slot(&m->layers[layer], which) = (Mat){rows, cols, codes, scales};
 }
 
 static inline float bf16(uint16_t u) {
@@ -456,12 +483,10 @@ static inline float bf16(uint16_t u) {
 
 /* Output head from the (tied) bf16 embedding, rounded to int8 groups. */
 void qw_set_head(Model *m, const uint16_t *w) {
-    Mat *a = &m->head;
     const int groups = m->C / 16, cols = m->C;
-    a->rows = m->V, a->cols = cols;
-    a->w = zalloc((size_t)m->V / 4 * groups * INT8_GROUP);
+    m->head = zalloc((size_t)m->V / 4 * groups * INT8_GROUP);
     parallel(m->V / 4, ^(int b) {
-        uint8_t *p = a->w + (size_t)b * groups * INT8_GROUP;
+        uint8_t *p = m->head + (size_t)b * groups * INT8_GROUP;
         for (int g = 0; g < groups; g++, p += INT8_GROUP) {
             float16_t s[4];
             for (int r = 0; r < 4; r++) {
@@ -549,13 +574,12 @@ void qw_eval(Model *m, const int32_t *tokens, int n, float *logits) {
 void qw_free(Model *m) {
     for (int i = 0; i < m->L; i++) {
         Layer *l = &m->layers[i];
-        for (int w = 0; w < 10; w++) free(mat_slot(l, w)->w);
         free(l->norm1); free(l->norm2); free(l->qnorm); free(l->knorm);
         free(l->conv); free(l->a); free(l->b); free(l->a_log);
         free(l->dt_bias); free(l->gnorm); free(l->state); free(l->hist);
         free(l->kc); free(l->vc);
     }
-    free(m->layers); free(m->head.w); free(m->norm);
+    free(m->layers); free(m->head); free(m->norm);
     free(m->x); free(m->h); free(m->f1); free(m->f2); free(m->f3);
     free(m->att); free(m->q8); free(m->qs);
     free(m);

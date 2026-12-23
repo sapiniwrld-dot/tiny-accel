@@ -127,6 +127,7 @@ class QwenDecoder:
             cfg["linear_num_key_heads"], cfg["linear_num_value_heads"], GD,
             context], np.int32)
         self.embed = get("embed_tokens.weight")["embed_tokens.weight"]
+        self._borrowed = [self.embed]  # C reads these arrays in place
         self._handle = self.lib.qw_new(dims.ctypes.data, cfg["rms_norm_eps"],
                                        rope["rope_theta"],
                                        self.embed.ctypes.data)
@@ -142,6 +143,8 @@ class QwenDecoder:
                 rows, cols = s.shape[0], s.shape[1] * 16
                 if w.nbytes * 2 != rows * cols or rows % 4:
                     raise ValueError(f"unexpected shape for {name}")
+                w, s = np.ascontiguousarray(w), np.ascontiguousarray(s)
+                self._borrowed += [w, s]
                 self.lib.qw_set_fp4(self._handle, l, which, rows, cols,
                                     w.ctypes.data, s.ctypes.data)
             small = NORMS_F32 | (ATTN_F32 if full else DELTA_F32)
