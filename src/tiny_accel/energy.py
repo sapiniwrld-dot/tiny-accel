@@ -13,10 +13,11 @@ Only *dynamic* energy is modeled: leakage, clock tree, control and long
 wires are excluded, so real chip energy would be higher.
 """
 
-import math
 from dataclasses import dataclass
 
-from .chip import VECTOR_COST, ChipConfig, footprint
+from .chip import (VECTOR_BYTES_PER_ELEMENT, VECTOR_COST, ChipConfig,
+                   placement)
+from .chip import matmul_bytes as chip_matmul_bytes
 from .compiler import CostReport, MatmulOp
 
 
@@ -31,46 +32,36 @@ class EnergyConfig:
 
 def matmul_bytes(op: MatmulOp, unit: str, chip: ChipConfig):
     """(operand bytes, activation bytes) moved through SRAM for one op."""
-    M, K, N = op.M, op.K, op.N
-    if unit == "gemv":  # no reuse: every row re-reads the operand
-        operand = M * K * N
-        act = M * K + M * N * 4
-    else:  # systolic: weights loaded once; inputs re-streamed per N tile;
-        # int32 partial sums read+written once per extra K tile
-        n_tiles = math.ceil(N / chip.array_cols)
-        k_tiles = math.ceil(K / chip.array_rows)
-        operand = K * N
-        act = M * K * n_tiles + M * N * 4 * (2 * k_tiles - 1)
+    operand, act = chip_matmul_bytes(op.M, op.K, op.N, unit, chip)
     return op.count * operand, op.count * act
 
 
 def energy_pj(rep: CostReport, cfg: dict, chip: ChipConfig,
               e: EnergyConfig = EnergyConfig()) -> dict:
     """Dynamic energy breakdown (pJ) for a costed schedule."""
-    fits = footprint(cfg)["total"] <= chip.sram_bytes
+    weights_in_sram, kv_in_sram = placement(cfg, chip)
     out = {"MACs": 0.0, "weight reads": 0.0, "KV reads": 0.0,
            "activations": 0.0, "vector math": 0.0}
     for op, unit in rep.entries:
         if isinstance(op, MatmulOp):
             operand, act = matmul_bytes(op, unit, chip)
             out["MACs"] += op.count * op.M * op.K * op.N * e.mac_int8_pj
-            if op.static:
-                per_b = e.sram_pj_per_byte if fits else e.dram_pj_per_byte
-                out["weight reads"] += operand * per_b
-            else:
-                out["KV reads"] += operand * e.sram_pj_per_byte
+            in_sram = weights_in_sram if op.static else kv_in_sram
+            per_b = e.sram_pj_per_byte if in_sram else e.dram_pj_per_byte
+            out["weight reads" if op.static else "KV reads"] += operand * per_b
             out["activations"] += act * e.scratch_pj_per_byte
         else:
             lane_ops = VECTOR_COST[op.kind] * op.elements
             out["vector math"] += lane_ops * e.vector_op_pj
-            out["activations"] += op.elements * 8 * e.scratch_pj_per_byte
+            out["activations"] += (op.elements * VECTOR_BYTES_PER_ELEMENT
+                                   * e.scratch_pj_per_byte)
     out["total"] = sum(out.values())
     return out
 
 
 # SRAM: optimistic = N5 bitcell-limited density [WC22] (31.8 Mib/mm^2);
 # conservative = TPUv4i product density incl. periphery [J21b].
-SRAM_MM2_PER_MIB = (8 / 31.8 * 1.048576, 1.048576 / 1.14)
+SRAM_MM2_PER_MIB = (8 / 31.8, 1.048576 / 1.14)
 # Compute: whole-die TOPS/mm^2 proxies (include SRAM + I/O, so pessimistic):
 # H100 at 4N [NV] and Groq TSP at 14 nm [G20].
 TOPS_PER_MM2 = (1979 / 814, 820 / 725)

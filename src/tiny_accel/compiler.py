@@ -8,7 +8,7 @@ schedule are exactly the ones the golden model issues.
 
 from dataclasses import dataclass, field
 
-from .chip import (ChipConfig, footprint, gemv_cycles, systolic_cycles,
+from .chip import (ChipConfig, gemv_cycles, placement, systolic_cycles,
                    vector_cycles)
 
 
@@ -19,7 +19,7 @@ class MatmulOp:
     M: int
     K: int
     N: int
-    static: bool  # True: model weights. False: KV cache (always in SRAM)
+    static: bool  # True: model weights. False: KV cache
 
 
 @dataclass(frozen=True)
@@ -107,16 +107,14 @@ def cost(schedule: list, cfg: dict, chip: ChipConfig,
     """Cycle cost of a schedule. force_unit pins every matmul to
     "systolic" or "gemv" (for what-if studies); default picks the faster.
     """
-    fits = footprint(cfg)["total"] <= chip.sram_bytes
-    rep = CostReport(chip=chip, weights_in_sram=fits)
+    weights_in_sram, kv_in_sram = placement(cfg, chip)
+    rep = CostReport(chip=chip, weights_in_sram=weights_in_sram)
     for op in schedule:
         if isinstance(op, MatmulOp):
-            in_sram = fits or not op.static
-            bpc = (chip.sram_bytes_per_cycle if in_sram
-                   else chip.dram_bytes_per_cycle)
+            in_sram = weights_in_sram if op.static else kv_in_sram
             options = {
-                "systolic": systolic_cycles(op.M, op.K, op.N, bpc, chip),
-                "gemv": gemv_cycles(op.M, op.K, op.N, bpc, chip),
+                "systolic": systolic_cycles(op.M, op.K, op.N, in_sram, chip),
+                "gemv": gemv_cycles(op.M, op.K, op.N, in_sram, chip),
             }
             unit = force_unit or min(options, key=options.get)
             cyc = op.count * (options[unit] + chip.op_overhead_cycles)

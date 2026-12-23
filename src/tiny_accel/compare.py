@@ -30,11 +30,12 @@ H100_TDP_W = 700            # SXM5, upper bound on power (NVIDIA)
 
 
 def kernels_per_token(n_layer):
-    """GPU kernels per decode step of measure_gpu.TorchKVDecoder, counted
-    by hand: per layer ln1, qkv, K write, V write, sdpa, reshape copy, proj,
-    add, ln2, fc, gelu, out, add (13); plus tok_emb, pos_emb, add, ln_f,
-    head, argmax (6)."""
-    return 13 * n_layer + 6
+    """GPU kernels per decode step of measure_gpu.TorchKVDecoder, assuming
+    one kernel per compute op: per layer ln1, qkv, K write, V write, sdpa,
+    proj, add, ln2, fc, gelu, out, add (12); plus tok_emb, pos_emb, add,
+    ln_f, head, argmax (6). Tests check this against a CPU op trace; it has
+    not been checked on CUDA."""
+    return 12 * n_layer + 6
 
 
 def stages_per_token(n_layer):
@@ -108,9 +109,11 @@ def main(argv=None):
           " they count only launch/sync overhead, not kernel run time.")
 
     best_h100 = ns * MEGAKERNEL_STAGE_US * 1e-6
-    print(f"\n  H100 energy/token at TDP (upper bound) for the megakernel "
-          f"case: {H100_TDP_W * best_h100 * 1e6:,.0f} uJ "
+    print(f"\n  H100 TDP x megakernel latency floor: "
+          f"{H100_TDP_W * best_h100 * 1e6:,.0f} uJ/token "
           f"vs chip {j_tok * 1e6:.2f} uJ (dynamic only)")
+    print("  Scale reference only, not a bound: TDP overstates power, the"
+          " latency floor understates time.")
 
     print("\n== sensitivity: control/sync overhead per op (modeled) ==")
     for ovh in (0, 10, 25, 50, 100):

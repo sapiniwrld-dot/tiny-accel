@@ -65,7 +65,7 @@ class TorchKVDecoder:
 def sync(device):
     if device.startswith("cuda"):
         torch.cuda.synchronize()
-    elif device == "mps":
+    elif device.startswith("mps"):
         torch.mps.synchronize()
 
 

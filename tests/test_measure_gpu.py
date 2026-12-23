@@ -1,7 +1,43 @@
+import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
-from tiny_accel.measure_gpu import TorchKVDecoder
+from tiny_accel.compare import kernels_per_token
+from tiny_accel.measure_gpu import TorchKVDecoder, sync
 from tiny_accel.model import GPT, GPTConfig
+
+# Ops that only change tensor metadata, so they launch no kernel.
+VIEW_OPS = {"view", "_unsafe_view", "slice", "split", "select", "transpose",
+            "t"}
+
+
+class ComputeOpCounter(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.count = 0
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        name = func._schema.name.removeprefix("aten::")
+        self.count += name not in VIEW_OPS
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("n_layer", [1, 4])
+def test_kernel_count_matches_traced_decode_step(n_layer):
+    cfg = GPTConfig(n_layer=n_layer, dropout=0.0)
+    dec = TorchKVDecoder(GPT(cfg), "cpu")
+    tok = torch.tensor([[1]])
+    with ComputeOpCounter() as ops:
+        dec.step(tok, 5).argmax(-1, keepdim=True)
+    assert ops.count == kernels_per_token(n_layer)
+
+
+@pytest.mark.parametrize("device", ["mps", "mps:0"])
+def test_sync_handles_indexed_mps_device(monkeypatch, device):
+    calls = []
+    monkeypatch.setattr(torch.mps, "synchronize", lambda: calls.append(1))
+    sync(device)
+    assert calls == [1]
 
 
 def test_torch_kv_decoder_matches_full_forward():

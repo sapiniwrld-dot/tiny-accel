@@ -221,6 +221,8 @@ def generate_cached(start_ids, P, cfg, ops, n_new, rng, temperature=1.0):
     """KV-cache generation; stops when the context window is full."""
     cache = KVCache(cfg["n_layer"])
     ids = list(start_ids)
+    if not ids:
+        raise ValueError("start_ids must contain at least one token")
     for t in ids:
         logits = decode_step(t, cache, P, cfg, ops)
     for _ in range(n_new):

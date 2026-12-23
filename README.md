@@ -18,7 +18,7 @@ sync overheads. On this deliberately narrow workload the model puts the chip at
 |---|---|---:|---:|---:|
 | tiny-accel chip (this project) | **MODELED** | 2.7 | 372,439 | 1.0× |
 | H100, fused megakernel, 21 stages (launch/sync only) | **ESTIMATE** | 42.0 | 23,810 | 15.6× faster |
-| H100, 58 kernels, CUDA Graphs (launch only) | **ESTIMATE** | 75.4 | 13,263 | 28.1× faster |
+| H100, 54 kernels, CUDA Graphs (launch only) | **ESTIMATE** | 70.2 | 14,245 | 26.1× faster |
 | M2 CPU, PyTorch eager, fp32 | **MEASURED** | 325.9 | 3,068 | 121.4× faster |
 | M2 GPU (MPS), PyTorch eager, fp32 | **MEASURED** | 663.6 | 1,507 | 247.1× faster |
 
@@ -41,7 +41,7 @@ silicon.
 > - **Energy is dynamic energy only**, using 7 nm per-operation constants
 >   (Jouppi et al., ISCA 2021). Leakage, the clock tree, control logic and long
 >   wires are excluded, so real energy would be higher.
-> - **Area is a wide range** (3.8–11.0 mm²). It comes from public SRAM-density
+> - **Area is a wide range** (3.7–11.0 mm²). It comes from public SRAM-density
 >   and whole-die TOPS/mm² proxies. No primary source for int8 MAC area was
 >   found.
 > - **The workload is deliberately narrow.** It is batch-1 decode of an
@@ -87,7 +87,8 @@ silicon.
 The **compiler** (`compiler.py`) turns a GPT forward pass into an op schedule.
 For each matmul it picks whichever unit is cheaper under the cost model. In v1,
 units run one op at a time with no overlap between ops. Inside an op, memory
-and compute overlap fully, and each op pays a fixed pipeline latency.
+and compute overlap fully, and each op pays a fixed pipeline latency. Weights,
+KV reads, activations and vector data all share the SRAM bandwidth.
 
 ### Why a weight-stationary array wastes batch-1 decode
 
@@ -128,7 +129,7 @@ Each layer is checked against the one below it:
 | Simulator "cycle" mode vs closed-form "fast" mode | Identical results and cycle counts |
 | int8 KV-cache decode vs full recompute (128 tokens) | max \|logit diff\| **0.00e+00**, top-1 agreement 100.00% |
 | Compiler schedule vs matmuls the golden model actually issues | `True` (decode and prefill; MAC count matches) |
-| Test suite | **32 passed** (`uv run pytest -q`) |
+| Test suite | **41 passed** (`uv run pytest -q`) |
 
 The int8 model still writes plausible pseudo-Shakespeare (from `evaluate`):
 
@@ -170,16 +171,17 @@ stated otherwise.
 | modeled chip (this project) | MODELED | 2.7 | 372,439 | 1.0× |
 | M2 CPU, PyTorch eager | MEASURED | 325.9 | 3,068 | 121.4× |
 | M2 GPU (MPS), PyTorch eager | MEASURED | 663.6 | 1,507 | 247.1× |
-| H100, 58 kernels, no graphs (launch only) | ESTIMATE | 121.8 | 8,210 | 45.4× |
-| H100, 58 kernels, CUDA Graphs (launch only) | ESTIMATE | 75.4 | 13,263 | 28.1× |
-| H100, 58 kernels at 5 µs stall each | ESTIMATE | 290.0 | 3,448 | 108.0× |
+| H100, 54 kernels, no graphs (launch only) | ESTIMATE | 113.4 | 8,818 | 42.2× |
+| H100, 54 kernels, CUDA Graphs (launch only) | ESTIMATE | 70.2 | 14,245 | 26.1× |
+| H100, 54 kernels at 5 µs stall each | ESTIMATE | 270.0 | 3,704 | 100.6× |
 | H100, fused megakernel, 21 stages | ESTIMATE | 42.0 | 23,810 | 15.6× |
 
 - Chip: 2.69 µs/token averaged over 128 decode positions (343.7 µs for 128
   tokens). A single token at position 127 takes 2.85 µs (350,508 tok/s).
   Prefill of 128 tokens takes 217.12 µs (589,541 tok/s).
-- H100 estimates: 58 kernels per token is a hand count of the PyTorch decoder
-  in `measure_gpu.py`. Each kernel is charged 2.1 µs (stream), 1.3 µs (CUDA
+- H100 estimates: 54 kernels per token assumes one kernel per compute op in the
+  PyTorch decoder in `measure_gpu.py`. The op count is tested against a CPU
+  trace; it has not been checked on CUDA. Each kernel is charged 2.1 µs (stream), 1.3 µs (CUDA
   Graphs) or an "optimistic 5 µs" stall. The megakernel row assumes 21
   dependent stages at ~2 µs each (2 loads + 2 stores at ~500 ns; that
   per-access figure was published for B200).
@@ -202,14 +204,14 @@ stated otherwise.
 Moving weights costs about 9× more than multiplying them. This is the classic
 result that data movement, not arithmetic, dominates inference energy.
 
-For scale only: 700 W TDP × 42 µs gives an H100 *upper bound* of 29,400 µJ per
-token for the megakernel case. That is TDP × an estimated latency, not a
-measurement, and it is not an apples-to-apples comparison with a dynamic-only
+For scale only: 700 W TDP × 42 µs gives 29,400 µJ per token for the H100
+megakernel case. This is not a bound in either direction: TDP overstates power,
+while 42 µs is a lower bound on latency. It is not a measurement, and it is not an apples-to-apples comparison with a dynamic-only
 model. Batch-1 power for H100 is not published.
 
 ### Area
 
-**3.8–11.0 mm²** in total: SRAM 2.1–7.4 mm², compute 1.7–3.6 mm², peak 4.1
+**3.7–11.0 mm²** in total: SRAM 2.0–7.4 mm², compute 1.7–3.6 mm², peak 4.1
 TOPS. The low end uses an analyst estimate of TSMC N5/N3E SRAM density
 (≈31.8 Mib/mm²). The high end uses TPUv4i's CMEM including periphery
 (≥1.14 MB/mm²). Compute area uses whole-die TOPS/mm² proxies (H100, Groq TSP)
@@ -240,15 +242,15 @@ in every configuration.
 
 | GEMV \ vector | 32 | 64 | 128 | 256 | Area mm² |
 |---|---:|---:|---:|---:|---|
-| 256 | 170,648 | 192,123 | 205,044 | 211,954 | 3.2–9.6 |
-| 512 | 239,234 | 283,688 | 312,793 | 329,164 | 3.4–10.1 |
-| **1024** | 299,401 | **372,439** | 424,268 | 454,959 | 3.8–11.0 |
-| 2048 | 342,466 | 441,501 | 516,262 | 562,430 | 4.6–12.8 |
+| 256 | 170,648 | 192,123 | 205,044 | 211,954 | 3.1–9.6 |
+| 512 | 239,234 | 283,688 | 312,793 | 329,164 | 3.3–10.1 |
+| **1024** | 299,401 | **372,439** | 424,268 | 454,959 | 3.7–11.0 |
+| 2048 | 339,587 | 436,729 | 509,749 | 554,708 | 4.5–12.8 |
 
 **Vector lanes are the cheapest lever.** From the default (1024 / 64), going
 to 128 vector lanes gives +14% tok/s. The area model does not count the
 vector unit, so its cost isn't shown; 64 extra lanes are small next to
-8 MiB of SRAM, but not free. Doubling GEMV lanes to 2048 gives +19% but raises area to 4.6–12.8 mm².
+8 MiB of SRAM, but not free. Doubling GEMV lanes to 2048 gives +17% but raises area to 4.5–12.8 mm².
 This matches the decode breakdown: once matmuls are fast, LayerNorm, softmax and
 GELU make up nearly half the cycles.
 
@@ -261,7 +263,7 @@ Prefill of 128 tokens:
 | auto (fastest unit) | 217.1 µs | 169.47 µJ |
 | GEMV engine only | 217.1 µs | 169.47 µJ |
 | systolic array only | 302.4 µs | 68.10 µJ |
-| auto, SRAM bandwidth cut to 256 B/cycle | 302.4 µs | 68.10 µJ |
+| auto, SRAM bandwidth cut to 256 B/cycle | 323.2 µs | 68.10 µJ |
 
 The array uses **~2.5× less energy** for prefill, because it reuses each
 weight across 128 tokens instead of re-reading it from SRAM. It is also **~39%

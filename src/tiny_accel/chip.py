@@ -11,7 +11,8 @@ Units on the chip:
 * vector unit     - `vector_lanes` lanes for LayerNorm, softmax, GELU,
                     (de)quantization and residual adds.
 * SRAM            - holds weights and the KV cache if they fit; otherwise
-                    weights stream from DRAM.
+                    weights stream from DRAM (see placement()). Its bandwidth
+                    is shared by operands, activations and vector data.
 
 Simplifications (v1): units run one op at a time (no overlap between ops),
 memory and compute inside an op overlap fully (cycles = max of the two),
@@ -31,6 +32,7 @@ VECTOR_COST = {
     "softmax": 4,      # max, exp (LUT), sum, divide
     "gelu": 6,         # tanh-GELU via LUT + a few multiplies
 }
+VECTOR_BYTES_PER_ELEMENT = 8  # one fp32 read + one fp32 write (assumed)
 
 
 @dataclass(frozen=True)
@@ -77,19 +79,52 @@ def footprint(cfg: dict) -> dict:
     return out
 
 
-def systolic_cycles(M, K, N, bytes_per_cycle, chip: ChipConfig) -> int:
+def placement(cfg: dict, chip: ChipConfig) -> tuple[bool, bool]:
+    """(weights in SRAM, KV cache in SRAM).
+
+    If everything fits, both are on chip. Otherwise the weights stream from
+    DRAM and the KV cache keeps the SRAM, unless it is too big by itself.
+    """
+    fp = footprint(cfg)
+    kv = fp["KV cache (int8)"] + fp["KV scales (fp32)"]
+    return fp["total"] <= chip.sram_bytes, kv <= chip.sram_bytes
+
+
+def matmul_bytes(M, K, N, unit: str, chip: ChipConfig) -> tuple[int, int]:
+    """(operand bytes, activation bytes) moved by one M x K x N matmul."""
+    if unit == "gemv":  # no reuse: every row re-reads the operand
+        return M * K * N, M * K + M * N * 4
+    # systolic: weights loaded once; inputs re-streamed per N tile;
+    # int32 partial sums read+written once per extra K tile
+    n_tiles = math.ceil(N / chip.array_cols)
+    k_tiles = math.ceil(K / chip.array_rows)
+    return K * N, M * K * n_tiles + M * N * 4 * (2 * k_tiles - 1)
+
+
+def _matmul_memory_cycles(M, K, N, unit, operand_in_sram, chip) -> int:
+    """Activations always use SRAM bandwidth; the operand shares it unless
+    it streams from DRAM, in which case the two transfers overlap."""
+    operand, act = matmul_bytes(M, K, N, unit, chip)
+    if operand_in_sram:
+        return math.ceil((operand + act) / chip.sram_bytes_per_cycle)
+    return max(math.ceil(operand / chip.dram_bytes_per_cycle),
+               math.ceil(act / chip.sram_bytes_per_cycle))
+
+
+def systolic_cycles(M, K, N, operand_in_sram: bool, chip: ChipConfig) -> int:
     compute = analytic_cycles(M, K, N, chip.array)
-    memory = math.ceil(K * N / bytes_per_cycle)  # each weight read once
-    return max(compute, memory)
+    return max(compute, _matmul_memory_cycles(M, K, N, "systolic",
+                                              operand_in_sram, chip))
 
 
-def gemv_cycles(M, K, N, bytes_per_cycle, chip: ChipConfig) -> int:
-    # No weight reuse across rows: every row re-reads the weights.
+def gemv_cycles(M, K, N, operand_in_sram: bool, chip: ChipConfig) -> int:
     compute = math.ceil(M * K * N / chip.gemv_lanes)
-    memory = math.ceil(M * K * N / bytes_per_cycle)
+    memory = _matmul_memory_cycles(M, K, N, "gemv", operand_in_sram, chip)
     return max(compute, memory) + chip.gemv_latency
 
 
 def vector_cycles(kind: str, elements: int, chip: ChipConfig) -> int:
-    work = VECTOR_COST[kind] * elements
-    return math.ceil(work / chip.vector_lanes) + chip.vector_latency
+    compute = math.ceil(VECTOR_COST[kind] * elements / chip.vector_lanes)
+    memory = math.ceil(VECTOR_BYTES_PER_ELEMENT * elements
+                       / chip.sram_bytes_per_cycle)
+    return max(compute, memory) + chip.vector_latency

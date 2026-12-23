@@ -8,7 +8,8 @@ from tiny_accel.chip import ChipConfig, footprint
 from tiny_accel.compiler import (MatmulTrace, cost, decode_schedule,
                                  matmul_signature, prefill_schedule)
 from tiny_accel.golden import (FloatOps, Int8Ops, KVCache, decode_step,
-                               forward, params_from_state_dict)
+                               forward, generate_cached,
+                               params_from_state_dict)
 from tiny_accel.model import GPT, GPTConfig
 from tiny_accel.systolic import ArrayConfig, SystolicArray
 
@@ -96,6 +97,36 @@ def test_unit_choice_and_dram_penalty():
     tiny_sram = replace(chip, sram_bytes=64 * 1024)
     slow = cost(decode_schedule(cfg, 127), cfg, tiny_sram)
     assert not slow.weights_in_sram and slow.cycles > dec.cycles
+
+
+def test_kv_cache_moves_to_dram_only_when_it_does_not_fit():
+    cfg = dict(CFG, n_embd=128, block_size=128, n_layer=4)
+    sched = decode_schedule(cfg, 127)
+
+    def qk_cycles(sram_bytes):
+        rep = cost(sched, cfg, replace(ChipConfig(), sram_bytes=sram_bytes))
+        return {name: cyc for name, _, cyc in rep.lines}["L0.qk"]
+
+    # 256 KiB holds the 144 KiB KV cache (with scales) but not the weights.
+    assert qk_cycles(256 * 1024) == qk_cycles(8 * 2**20)
+    assert qk_cycles(1024) > qk_cycles(256 * 1024)
+
+
+def test_low_sram_bandwidth_slows_vector_ops_and_activations():
+    cfg = dict(CFG, n_embd=128, block_size=128, n_layer=4)
+    sched = prefill_schedule(cfg, 128)
+    wide, mid, narrow = (
+        cost(sched, cfg, replace(ChipConfig(), sram_bytes_per_cycle=b),
+             force_unit="systolic").cycles_by_unit
+        for b in (2048, 256, 16))
+    assert wide["vector"] < mid["vector"] < narrow["vector"]
+    assert narrow["systolic"] > wide["systolic"]
+
+
+def test_generate_cached_rejects_empty_prompt(P):
+    with pytest.raises(ValueError, match="start_ids"):
+        generate_cached([], P, CFG, FloatOps(P, CFG), 3,
+                        np.random.default_rng(0))
 
 
 def test_footprint_counts_weights():

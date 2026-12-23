@@ -59,6 +59,20 @@ def test_forced_units_and_overhead():
     assert slow.cycles - base.cycles == 10 * n_instances
 
 
+def test_kv_reads_cost_dram_energy_when_cache_does_not_fit():
+    chip = ChipConfig()
+    tiny = replace(chip, sram_bytes=1024)
+    a = energy_pj(cost(decode_schedule(CFG, 127), CFG, chip), CFG, chip)
+    b = energy_pj(cost(decode_schedule(CFG, 127), CFG, tiny), CFG, tiny)
+    assert b["KV reads"] > 20 * a["KV reads"]
+
+
+def test_sram_area_uses_published_density():
+    # 1 MiB is 8 Mib, at 31.8 Mib/mm^2.
+    a = area_mm2(replace(ChipConfig(), sram_bytes=2**20))
+    assert a["SRAM"][0] == pytest.approx(8 / 31.8)
+
+
 def test_area_ranges_are_ordered():
     a = area_mm2(ChipConfig())
     for k in ("SRAM", "compute", "total"):
