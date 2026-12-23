@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .chip import ChipConfig
 from .compiler import cost, decode_schedule, prefill_schedule
-from .energy import area_mm2, energy_pj
+from .energy import SRAM_BANK_PJ, EnergyConfig, area_mm2, energy_pj
 from .golden import load_checkpoint
 from .model import GPTConfig
 
@@ -47,13 +47,13 @@ def stages_per_token(n_layer):
     return 5 * n_layer + 1
 
 
-def decode_stats(cfg, chip):
+def decode_stats(cfg, chip, e=EnergyConfig()):
     T = cfg["block_size"]
     secs = joules = 0.0
     for t in range(T):
         rep = cost(decode_schedule(cfg, t), cfg, chip)
         secs += rep.seconds
-        joules += energy_pj(rep, cfg, chip)["total"] * 1e-12
+        joules += energy_pj(rep, cfg, chip, e)["total"] * 1e-12
     return secs / T, joules / T  # per token
 
 
@@ -126,6 +126,18 @@ def main(argv=None):
               f"({1 / s:9,.0f} tok/s); fastest H100 estimate "
               f"{best_h100 / s:5.1f}x slower, native M2 CPU "
               f"{1 / M2_NATIVE_TPS / s:4.1f}x slower")
+
+    print("\n== sensitivity: SRAM bank size (modeled dynamic energy) ==")
+    print(f"  {'bank':>5s} {'pJ/64b':>6s} {'decode uJ/tok':>13s} {'W':>5s} "
+          f"{'prefill GEMV uJ':>15s} {'prefill array uJ':>16s}")
+    for bank, pj in SRAM_BANK_PJ.items():
+        e = EnergyConfig(sram_pj_per_byte=pj / 8)
+        s, j = decode_stats(cfg, chip, e)
+        pre = [energy_pj(cost(prefill_schedule(cfg, T), cfg, chip,
+                              force_unit=u), cfg, chip, e)["total"] * 1e-6
+               for u in ("gemv", "systolic")]
+        print(f"  {bank:>5s} {pj:6.1f} {j * 1e6:13.2f} {j / s:5.2f} "
+              f"{pre[0]:15.2f} {pre[1]:16.2f}")
 
     print("\n== design sweep: decode (modeled) ==")
     print(f"  {'gemv':>5s} {'vector':>6s} {'tok/s':>9s} {'uJ/tok':>7s} "

@@ -5,7 +5,8 @@ import pytest
 from tiny_accel.chip import ChipConfig
 from tiny_accel.compiler import (MatmulOp, cost, decode_schedule,
                                  prefill_schedule)
-from tiny_accel.energy import EnergyConfig, area_mm2, energy_pj, matmul_bytes
+from tiny_accel.energy import (SRAM_BANK_PJ, EnergyConfig, area_mm2,
+                               energy_pj, matmul_bytes)
 
 CFG = dict(vocab_size=65, block_size=128, n_layer=4, n_head=4, n_embd=128,
            dropout=0.0)
@@ -57,6 +58,19 @@ def test_forced_units_and_overhead():
                 replace(chip, op_overhead_cycles=10))
     n_instances = sum(getattr(op, "count", 1) for op, _ in base.entries)
     assert slow.cycles - base.cycles == 10 * n_instances
+
+
+def test_sram_bank_energy_scales_only_sram_reads():
+    chip = ChipConfig()
+    rep = cost(decode_schedule(CFG, 127), CFG, chip)
+    small, big = (energy_pj(rep, CFG, chip,
+                            EnergyConfig(sram_pj_per_byte=pj / 8))
+                  for pj in (SRAM_BANK_PJ["32 KB"], SRAM_BANK_PJ["1 MB"]))
+    assert small == energy_pj(rep, CFG, chip)  # 32 KB banks are the default
+    for k in ("weight reads", "KV reads"):
+        assert big[k] == pytest.approx(small[k] * 14 / 8.5)
+    for k in ("MACs", "activations", "vector math"):
+        assert big[k] == small[k]
 
 
 def test_kv_reads_cost_dram_energy_when_cache_does_not_fit():

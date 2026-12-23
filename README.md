@@ -40,7 +40,8 @@ silicon.
 >   ([Hazy Research, 2025](https://hazyresearch.stanford.edu/blog/2025-05-27-no-bubbles)).
 >   They are lower bounds on latency and leave out kernel run time.
 > - **Energy is dynamic energy only**, using 7 nm per-operation constants
->   (Jouppi et al., ISCA 2021). Leakage, the clock tree, control logic and long
+>   (Jouppi et al., ISCA 2021) and 32 KB SRAM banks; 1 MB banks would raise it
+>   by about half. Leakage, the clock tree, control logic and long
 >   wires are excluded, so real energy would be higher.
 > - **Area is a wide range** (3.7–11.0 mm²). It comes from public SRAM-density
 >   and whole-die TOPS/mm² proxies. No primary source for int8 MAC area was
@@ -134,7 +135,7 @@ Each layer is checked against the one below it:
 | int8 KV-cache decode vs full recompute (128 tokens) | max \|logit diff\| **0.00e+00**, top-1 agreement 100.00% |
 | Compiler schedule vs matmuls the golden model actually issues | `True` (decode and prefill; MAC count matches) |
 | Native C/NEON int8 decoder vs int8 golden model (random weights) | Same scheme, not bit-exact: rounding flips move logits by up to ~1.5% of the largest logit |
-| Test suite | **45 passed** (`uv run pytest -q`) |
+| Test suite | **46 passed** (`uv run pytest -q`) |
 
 The int8 model still writes plausible pseudo-Shakespeare (from `evaluate`):
 
@@ -215,6 +216,18 @@ stated otherwise.
 
 Moving weights costs about 9× more than multiplying them. This is the classic
 result that data movement, not arithmetic, dominates inference energy.
+
+These numbers assume the 8 MiB of SRAM is built from 32 KB banks. Larger banks
+cost more per read, and that one assumption moves the total by about half:
+
+| SRAM bank | pJ per 64-bit read | Decode µJ/token | Decode W | Prefill, GEMV only | Prefill, array only |
+|---|---:|---:|---:|---:|---:|
+| **32 KB (default)** | 8.5 | **1.21** | 0.45 | 169.47 µJ | 68.10 µJ |
+| 1 MB | 14.0 | 1.80 | 0.67 | 250.94 µJ | 68.74 µJ |
+
+With 1 MB banks the systolic array's prefill energy advantage grows from ~2.5×
+to ~3.7×, because it reads each weight only once. Neither row includes the wires
+that connect the banks.
 
 For scale only: 700 W TDP × 42 µs gives 29,400 µJ per token for the H100
 megakernel case. This is not a bound in either direction: TDP overstates power,

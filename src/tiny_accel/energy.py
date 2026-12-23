@@ -21,11 +21,16 @@ from .chip import matmul_bytes as chip_matmul_bytes
 from .compiler import CostReport, MatmulOp
 
 
+# Main-SRAM read energy by bank size, pJ per 64-bit access [J21]. The model
+# assumes the 8 MiB is built from small banks; bigger banks cost more.
+SRAM_BANK_PJ = {"32 KB": 8.5, "1 MB": 14.0}
+
+
 @dataclass(frozen=True)
 class EnergyConfig:
     mac_int8_pj: float = 0.07 + 0.03      # int8 mult + int32 add [J21]
     vector_op_pj: float = (0.38 + 1.31) / 2  # avg fp32 add/mult [J21]
-    sram_pj_per_byte: float = 8.5 / 8     # 32 KB bank, 64-bit read [J21]
+    sram_pj_per_byte: float = SRAM_BANK_PJ["32 KB"] / 8
     scratch_pj_per_byte: float = 7.5 / 8  # 8 KB bank, 64-bit read [J21]
     dram_pj_per_byte: float = 3.97 * 8    # HBM2 total [OC17]
 
